@@ -162,6 +162,17 @@ class TestExperimentRules(unittest.TestCase):
         self.assertEqual(result.steps[0].argument, "a test")
         self.assertEqual(result.termination, "tool_error")
 
+    def test_evaluation_does_not_subtract_cache_hits_from_new_input(self):
+        row = pd.Series({"question": "Question?", "answer": "5"})
+        generate = Mock(side_effect=[
+            ("Action: Calculate[2+3]", TokenUsage(10, 4)),
+            ("Action: Finish[5]", TokenUsage(3, 2, 13)),
+        ])
+        result = run_react(row["question"], generate, task="gsm8k")
+        record = score_run(result, row, "gsm8k")
+        self.assertEqual(result.token_usage, TokenUsage(13, 6, 13))
+        self.assertEqual((record["input_tokens"], record["output_tokens"]), (13, 6))
+
     def test_selected_rows_form_one_corpus_and_support_can_be_scored(self):
         rows = pd.DataFrame([
             {"question": "Question?", "answer": "Rome",
@@ -187,12 +198,13 @@ class TestExperimentRules(unittest.TestCase):
         model.config = {"max_new_tokens": 256}
         model.use_kv_cache = False
         model.tokenizer = Mock()
-        model.tokenizer.apply_chat_template.return_value = BatchEncoding(
-            {"input_ids": torch.tensor([[1, 2, 3]])}
-        )
+        model.reset_cache()
+        model.tokenizer.apply_chat_template.return_value = "prompt"
+        model.tokenizer.return_value = BatchEncoding({"input_ids": torch.tensor([[1, 2, 3]])})
         raw = " Action: Finish[5]\nObservation: fabricated\nAction: Finish[9]\n"
         model.tokenizer.decode.return_value = raw
         model.model = Mock(device="cpu")
+        model.model.generation_config.eos_token_id = None
         model.model.generate.return_value = GenerateDecoderOnlyOutput(
             sequences=torch.tensor([[1, 2, 3, 4, 5]])
         )
@@ -222,7 +234,11 @@ class TestExperimentRules(unittest.TestCase):
 
 
 class TestKVCache(unittest.TestCase):
-    """The cached model must generate exactly what the uncached one does."""
+    """Cached decoding must agree with a fresh forward pass on identical IDs."""
+
+    @staticmethod
+    def render(messages, **_):
+        return "".join(f"<{m['role']}>{m['content']}</turn>" for m in messages) + "<assistant>"
 
     @staticmethod
     def tiny_model(config):
@@ -235,27 +251,69 @@ class TestKVCache(unittest.TestCase):
         model.reset_cache()
         return model
 
-    def run_turns(self, model, use_cache):
-        """Three calls whose inputs extend each other, as in a ReAct episode,
-        then one unrelated input, as for the next question."""
-        model.use_kv_cache = use_cache
-        model.reset_cache()
-        inputs = [list(range(1, 13)), list(range(1, 25)), list(range(1, 40)), [5, 4, 3, 2]]
-        calls = []
-        for ids in inputs:
-            model.tokenizer.apply_chat_template.return_value = BatchEncoding(
-                {"input_ids": torch.tensor([ids]), "attention_mask": torch.ones(1, len(ids), dtype=torch.long)}
-            )
-            calls.append(model.generate([{"role": "user", "content": "x"}]))
-        return calls
-
     def check(self, config):
         model = self.tiny_model(config)
-        uncached = self.run_turns(model, use_cache=False)
-        cached = self.run_turns(model, use_cache=True)
-        self.assertEqual([text for text, _ in cached], [text for text, _ in uncached])
-        self.assertEqual([usage.cached_tokens for _, usage in cached], [0, 12, 24, 0])
-        self.assertTrue(all(usage.cached_tokens == 0 for _, usage in uncached))
+        model.model.generation_config.eos_token_id = None
+        model.use_kv_cache = True
+        model.tokenizer.apply_chat_template.side_effect = self.render
+        first = list(range(1, 13))
+        extra = [13, 14, 15]
+        model.tokenizer.return_value = BatchEncoding({"input_ids": torch.tensor([first])})
+        model.tokenizer.encode.return_value = extra
+        messages = [{"role": "user", "content": "Question"}]
+        previous_ids = []
+        for i in range(3):
+            expected_ids = first if i == 0 else previous_ids + extra
+            reply, usage = model.generate(messages)
+            expected = model.model.generate(torch.tensor([expected_ids]), max_new_tokens=6)
+            self.assertEqual(model._sequence.tolist(), expected.tolist())
+            self.assertEqual(usage.input_tokens, len(first) if i == 0 else len(extra))
+            self.assertEqual(usage.cached_tokens, 0 if i == 0 else len(previous_ids) - 1)
+            previous_ids = expected[0].tolist()
+            messages += [{"role": "assistant", "content": reply}, {"role": "user", "content": f"Turn {i}"}]
+        model.tokenizer.assert_called_once()
+        _, usage = model.generate([{"role": "user", "content": "New question"}])
+        self.assertEqual(usage.cached_tokens, 0)
+
+    def test_keeps_split_reply_ids_and_does_not_duplicate_eos(self):
+        for use_cache in (True, False):
+            with self.subTest(use_cache=use_cache):
+                self.check_split_reply(use_cache)
+
+    def check_split_reply(self, use_cache):
+        model = self.tiny_model(Qwen2Config(
+            vocab_size=64, hidden_size=32, intermediate_size=64, num_hidden_layers=1,
+            num_attention_heads=4, num_key_value_heads=2, eos_token_id=6,
+        ))
+        model.use_kv_cache = use_cache
+        model.tokenizer.apply_chat_template.side_effect = self.render
+        # The model produces [4, 5] for "ab", but encoding the full next
+        # prompt would replace that pair with [9].
+        model.tokenizer.decode.side_effect = None
+        model.tokenizer.decode.return_value = "ab"
+        model.tokenizer.side_effect = [
+            BatchEncoding({"input_ids": torch.tensor([[1, 2, 3]])}),
+            BatchEncoding({"input_ids": torch.tensor([[1, 2, 3, 9, 6, 7]])}),
+        ]
+        model.tokenizer.encode.return_value = [6, 7]
+        cache = Mock()
+        cache.get_seq_length.return_value = 5
+        model.model.generate = Mock(side_effect=[
+            GenerateDecoderOnlyOutput(sequences=torch.tensor([[1, 2, 3, 4, 5, 6]]), past_key_values=cache),
+            GenerateDecoderOnlyOutput(sequences=torch.tensor([[1, 2, 3, 4, 5, 6, 7, 8]]), past_key_values=cache),
+        ])
+        messages = [{"role": "user", "content": "Question"}]
+        reply, usage = model.generate(messages)
+        self.assertEqual(usage, TokenUsage(3, 3))
+        _, usage = model.generate(messages + [
+            {"role": "assistant", "content": reply}, {"role": "user", "content": "Next"},
+        ])
+        args = model.model.generate.call_args.kwargs
+        self.assertEqual(args["input_ids"].tolist(), [[1, 2, 3, 4, 5, 6, 7]])
+        self.assertIs(args["past_key_values"], cache if use_cache else None)
+        self.assertEqual(usage, TokenUsage(1, 1, 5 if use_cache else 0))
+        model.tokenizer.assert_called_once()
+        model.tokenizer.encode.assert_called_once_with("</turn><user>Next</turn><assistant>", add_special_tokens=False)
 
     def test_full_attention(self):
         self.check(Qwen2Config(

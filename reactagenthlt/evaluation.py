@@ -86,8 +86,7 @@ def score_run(result: RunResult, row: pd.Series, dataset: str) -> dict:
         "actions": len(result.steps),
         "failed_action": result.termination in FAILED_ACTIONS,
         "seconds": result.elapsed_seconds,
-        # Only the input computed at each call: the KV-cached prefix is not counted.
-        "input_tokens": tokens.input_tokens - tokens.cached_tokens,
+        "input_tokens": tokens.input_tokens,
         "output_tokens": tokens.output_tokens,
     }
     if dataset == "hotpotqa":

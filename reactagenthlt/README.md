@@ -11,7 +11,19 @@
   - **`llama_cpp`**: connects to a local `llama-server` (`llama.cpp`) via JSON
     config (`"backend": "llama_cpp"`, `"base_url": "http://127.0.0.1:8080"`) or
     directly with `LlamaCppLanguageModel(base_url, model, max_new_tokens)`,
-    supporting prefix KV caching, exact token accounting, and regex stop criteria.
+    supporting prefix KV caching and regex stop criteria.
+
+Both backends carry forward sampled token IDs on a normal continuation and
+tokenize only the new suffix. With `kv_cache` enabled (the default), they also
+reuse matching KV entries. A different history, a chat template that rewrites
+the previous prompt, or a `llama-server` stream that omits some sampled IDs
+falls back to a freshly tokenized prompt.
+
+`input_tokens` counts newly supplied prompt material (instructions, questions,
+observations and chat-template framing), not previous assistant output. This
+count does not depend on a cache hit. `output_tokens` counts tokens sampled by
+the model, including tokens hidden by stop handling or decoding. `cached_tokens`
+reports KV reuse separately and should not be subtracted from `input_tokens`.
 
 ## Agents (`reactagenthlt.agents`)
 
@@ -79,8 +91,8 @@ verbose=False)` → per-question `DataFrame` (live running metrics on progress
 
 Metrics per question:
 
-- Common: `actions`, `failed_action`, `seconds`, `input_tokens` (excluding
-  KV-cached prefix), `output_tokens`, `correct`.
+- Common: `actions`, `failed_action`, `seconds`, `input_tokens` (new prompt
+  material only), `output_tokens`, `correct`.
 - HotpotQA: `em`, `precision`, `recall`, `f1` (official normalization; `correct`
   when `f1 >= 0.5`), `searches`, `gold_searches`.
 - GSM8K: numerical match on the last number in the prediction (with thousands

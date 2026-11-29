@@ -197,40 +197,25 @@ class TestLlamaCppLanguageModel(unittest.TestCase):
             payload = json.loads(request.data.decode("utf-8"))
             requests_seen.append((request.full_url, payload))
             if request.full_url.endswith("/apply-template"):
-                return _FakeHTTPResponse(json.dumps({"prompt": "PROMPT"}).encode())
-            if len(requests_seen) == 2:
-                return _FakeHTTPResponse(
-                    self._sse(
-                        {
-                            "content": "Thought: calc.\nAction: Calculate[2+3]\nObservation: fake",
-                            "tokens_evaluated": 20,
-                            "tokens_predicted": 9,
-                            "timings": {"cache_n": 0},
-                        },
-                        {
-                            "stop": True,
-                            "tokens_evaluated": 20,
-                            "tokens_predicted": 9,
-                            "timings": {"cache_n": 0},
-                        },
-                    )
-                )
-            return _FakeHTTPResponse(
-                self._sse(
-                    {
-                        "content": " Action: Finish[5] ",
-                        "tokens_evaluated": 28,
-                        "tokens_predicted": 4,
-                        "timings": {"cache_n": 20},
-                    },
-                    {
-                        "stop": True,
-                        "tokens_evaluated": 28,
-                        "tokens_predicted": 4,
-                        "timings": {"cache_n": 20},
-                    },
-                )
-            )
+                prompt = "".join(
+                    f"<{m['role']}>{m['content']}</turn>" for m in payload["messages"]
+                ) + "<assistant>"
+                return _FakeHTTPResponse(json.dumps({"prompt": prompt}).encode())
+            if request.full_url.endswith("/tokenize"):
+                tokens = [1, 2] if payload["add_special"] else [6, 7]
+                return _FakeHTTPResponse(json.dumps({"tokens": tokens}).encode())
+            if not payload["cache_prompt"]:
+                return _FakeHTTPResponse(self._sse(
+                    {"content": "Thought: calc.\n", "tokens": [3], "tokens_evaluated": 2,
+                     "tokens_predicted": 1, "timings": {"cache_n": 0}},
+                    {"content": "Action: Calculate[2+3]\nObservation: fake", "tokens": [4],
+                     "tokens_evaluated": 2, "tokens_predicted": 2, "timings": {"cache_n": 0}},
+                ))
+            return _FakeHTTPResponse(self._sse(
+                {"content": " Action: Finish[5] ", "tokens": [8], "tokens_evaluated": 6,
+                 "tokens_predicted": 1, "timings": {"cache_n": 3}},
+                {"stop": True, "tokens_evaluated": 6, "tokens_predicted": 1, "timings": {"cache_n": 3}},
+            ))
 
         with tempfile.TemporaryDirectory() as tmp:
             config_path = Path(tmp) / "lfm3-local.json"
@@ -260,12 +245,45 @@ class TestLlamaCppLanguageModel(unittest.TestCase):
             text2, usage2 = model.generate(turn2, strip_output=False)
 
         self.assertEqual(text1, "Thought: calc.\nAction: Calculate[2+3]")
-        self.assertEqual(usage1, TokenUsage(20, 9, 0))
+        self.assertEqual(usage1, TokenUsage(2, 2, 0))
         self.assertEqual(text2, " Action: Finish[5] ")
-        self.assertEqual(usage2, TokenUsage(28, 4, 20))
-        self.assertFalse(requests_seen[1][1]["cache_prompt"])
-        self.assertEqual(requests_seen[1][1]["temperature"], 0.0)
-        self.assertTrue(requests_seen[3][1]["cache_prompt"])
+        self.assertEqual(usage2, TokenUsage(2, 1, 3))
+        first, second = [p for url, p in requests_seen if url.endswith("/completion")]
+        self.assertFalse(first["cache_prompt"])
+        self.assertEqual(first["temperature"], 0.0)
+        self.assertTrue(first["return_tokens"])
+        self.assertEqual(first["prompt"], [1, 2])
+        self.assertTrue(second["cache_prompt"])
+        self.assertEqual(second["prompt"], [1, 2, 3, 4, 6, 7])
+        _, suffix = [p for url, p in requests_seen if url.endswith("/tokenize")]
+        self.assertEqual(suffix, {
+            "content": "</turn><user>Observation: 5\n</turn><assistant>", "add_special": False,
+        })
+
+    def test_llama_cpp_counts_new_input_even_when_stream_omits_token_ids(self):
+        model = LlamaCppLanguageModel("http://localhost:8080", "model")
+        model._render = Mock(side_effect=lambda messages: "".join(
+            f"<{m['role']}>{m['content']}</turn>" for m in messages
+        ) + "<assistant>")
+        model._tokenize = Mock(side_effect=[[1, 2], [6, 7], [1, 2, 9, 6, 7]])
+
+        def response(input_count):
+            usage = {"tokens_evaluated": input_count, "tokens_predicted": 2, "timings": {"cache_n": 0}}
+            return _FakeHTTPResponse(self._sse(
+                {"content": "ab", "tokens": [4], **usage}, {"stop": True, **usage},
+            ))
+
+        with patch.object(model, "_post", side_effect=[response(2), response(5)]) as post:
+            messages = [{"role": "user", "content": "Question"}]
+            reply, usage = model.generate(messages)
+            self.assertEqual(usage, TokenUsage(2, 2))
+            _, usage = model.generate(messages + [
+                {"role": "assistant", "content": reply}, {"role": "user", "content": "Next"},
+            ])
+            self.assertEqual(usage, TokenUsage(2, 2))
+            payload = post.call_args.args[1]
+            self.assertEqual(payload["prompt"], [1, 2, 9, 6, 7])
+            self.assertFalse(payload["cache_prompt"])
 
     def test_direct_llama_cpp_client_and_reset_cache(self):
         model = LlamaCppLanguageModel(
