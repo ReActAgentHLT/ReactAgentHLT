@@ -56,7 +56,7 @@ if __name__ == "__main__":
     language_model = LanguageModel(args.config)
     agent = StandardAgent(language_model)
 
-    agent.add_system_prompt("your name is Mario and you are an helpful assistant")
+    agent.add_system_prompt("You are an helpful assistant")
     while True:
         try:
             prompt = input("user: ")

@@ -16,7 +16,6 @@ from functools import partial
 from time import perf_counter
 
 from reactagenthlt.agents.base import BaseAgent, Response
-from reactagenthlt.language_model import LanguageModel, TokenUsage
 from reactagenthlt.agents.parsing import (
     ACTION_END,
     FINISH_END,
@@ -28,6 +27,7 @@ from reactagenthlt.agents.parsing import (
     validate_final_answer,
 )
 from reactagenthlt.agents.prompts import COT, DIRECT, FORCE_FINISH, REACT, REITERATE
+from reactagenthlt.language_model import LanguageModel, TokenUsage
 from reactagenthlt.tools import Calculator, SearchEngine
 
 TOOLS = {"Search", "Calculate"}
@@ -37,6 +37,7 @@ BASELINES = {"direct": DIRECT, "cot": COT}
 AGENT_MODES = {"react", "focused_react"}
 
 Generate = Callable[[list[dict[str, str]]], tuple[str, TokenUsage]]
+Trace = Callable[[str, str], None]  # event ("reply" or "observation"), text
 
 
 @dataclass
@@ -100,6 +101,7 @@ def _call_model(
     prompt: str,
     result: RunResult,
     forced: bool = False,
+    on_trace: Trace | None = None,
 ) -> StepTrace | None:
     """Send one user turn, record the call and parse the reply; None ends the run."""
     messages.append({"role": "user", "content": prompt})
@@ -122,6 +124,9 @@ def _call_model(
     finally:
         step.generation_time = perf_counter() - call_start
 
+    if on_trace is not None:
+        on_trace("reply", text)
+
     try:
         _read_step(text, step, result)
     except InvalidOutput as error:
@@ -142,6 +147,7 @@ def run_react(
     calculator: Calculator | None = None,
     max_steps: int | None = None,
     system_prompts: Iterable[dict[str, str]] = (),
+    on_trace: Trace | None = None,
 ) -> RunResult:
     """
     Run the main ReAct reasoning and action loop.
@@ -169,6 +175,7 @@ def run_react(
         calculator: An existing Calculator instance (a new one by default).
         max_steps: Maximum number of ordinary model calls (default: 9).
         system_prompts: System messages sent before the question.
+        on_trace: Optional callback for each model reply and successful tool result.
 
     Returns:
         The answer, the termination reason and a trace of every model call.
@@ -212,7 +219,7 @@ def run_react(
             prompt += "\n" + REITERATE.format(question=question)
 
         # Ask the language model to generate its next action.
-        step = _call_model(generate, messages, prompt, result)
+        step = _call_model(generate, messages, prompt, result, on_trace=on_trace)
 
         # Stop on an invalid reply or model failure, or when the model
         # provides its final answer.
@@ -228,7 +235,9 @@ def run_react(
         # repeating the tool. This one extra call is allowed past the budget.
         if focused and step.repeated:
             finish = FORCE_FINISH.format(question=question, answer="answer")
-            _call_model(generate, messages, finish, result, forced=True)
+            _call_model(
+                generate, messages, finish, result, forced=True, on_trace=on_trace
+            )
             break
 
         # Execute the requested tool with Federico's tools. A calculator error
@@ -255,6 +264,8 @@ def run_react(
         # The model will receive this observation in the next step.
         seen_actions.add(action_key)
         prompt = f"Observation: {step.observation}\n"
+        if on_trace is not None:
+            on_trace("observation", step.observation)
 
     result.elapsed_seconds = perf_counter() - start
     return result
@@ -293,6 +304,7 @@ class ReActAgent(BaseAgent):
         mode: str = "react",
         do_sample: bool = False,
         stream: bool = False,
+        on_trace: Trace | None = None,
     ) -> RunResult:
         """Return the full trace for one question and experiment condition."""
         generate = partial(
@@ -311,6 +323,7 @@ class ReActAgent(BaseAgent):
             calculator=self.calculator,
             max_steps=self.max_steps,
             system_prompts=self.system_prompts,
+            on_trace=on_trace,
         )
 
     def ask(
@@ -326,6 +339,11 @@ class ReActAgent(BaseAgent):
 
 if __name__ == "__main__":
     import argparse
+    import os
+    import sys
+    from contextlib import nullcontext, redirect_stdout
+
+    from reactagenthlt.agents.trace_output import TraceOutput
 
     parser = argparse.ArgumentParser()
     parser.add_argument("config", type=str, help="filepath to model config")
@@ -334,19 +352,42 @@ if __name__ == "__main__":
     args = parser.parse_args()
 
     language_model = LanguageModel(args.config)
-    search_engine = SearchEngine(kind="sparse", search_by="document", top_k=2)
+    search_engine = SearchEngine(kind="sparse", search_by="document", top_k=4)
     agent = ReActAgent(language_model, search_engine=search_engine)
+    trace = TraceOutput(
+        sys.stdout,
+        color=sys.stdout.isatty()
+        and "NO_COLOR" not in os.environ
+        and os.getenv("TERM") != "dumb",
+    )
+
+    def show_trace(event: str, text: str) -> None:
+        if event == "observation":
+            trace.end_line()
+            print(f"Observation: {text}", file=trace, flush=True)
+        elif not args.stream:
+            trace.write(text)
+            trace.end_line()
+            trace.flush()
+
     while True:
         try:
-            prompt = input("Question: ")
-            response = agent.ask(prompt, do_sample=args.sample, stream=args.stream)
-            if not args.stream:
-                print(response.output)
-
-            print()
-            print(f"input tokens: {response.token_usage.input_tokens}")
-            print(f"output tokens: {response.token_usage.output_tokens}")
-            print(f"generation time: {response.generation_time:.2f} seconds")
-            print("=" * 50)
+            prompt = input(f"{trace.format_label('Question:')} ")
         except EOFError:
             break
+        with redirect_stdout(trace) if args.stream else nullcontext():
+            result = agent.run(
+                prompt, do_sample=args.sample, stream=args.stream, on_trace=show_trace
+            )
+        trace.end_line()
+        if result.answer is not None:
+            print(f"{trace.format_label('Answer:')} {result.answer}")
+        else:
+            print(f"No answer ({result.termination}).")
+
+        print()
+        usage = result.token_usage
+        print(f"input tokens: {usage.input_tokens}")
+        print(f"output tokens: {usage.output_tokens}")
+        print(f"generation time: {result.generation_time:.2f} seconds")
+        print("=" * 50)

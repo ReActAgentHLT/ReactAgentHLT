@@ -25,6 +25,32 @@ count does not depend on a cache hit. `output_tokens` counts tokens sampled by
 the model, including tokens hidden by stop handling or decoding. `cached_tokens`
 reports KV reuse separately and should not be subtracted from `input_tokens`.
 
+### Quantized models (GGUF)
+
+The `configs/*-q4.json` files target `Q4_K_M` weights via `llama-server`.
+Start **one** of these servers at a time; all three configs use port `8080`.
+The first launch downloads the weights. If you already have the GGUF file,
+replace `-hf <repo>:Q4_K_M` with `-m /path/to/model.gguf`.
+
+```bash
+# configs/gemma2-2B-q4.json
+llama-server -hf bartowski/gemma-2-2b-it-GGUF:Q4_K_M --port 8080 --alias gemma2-2b-q4
+
+# configs/lfm3-1.7B-q4.json (disable native thinking as in the Transformers config)
+llama-server -hf LiquidAI/LFM3-1.7B-GGUF:Q4_K_M --port 8080 --alias lfm3-1.7b-q4 \
+  --chat-template-kwargs '{"enable_thinking":false}'
+
+# configs/qwen2.5-3B-q4.json
+llama-server -hf Qwen/Qwen2.5-3B-Instruct-GGUF:Q4_K_M --port 8080 --alias qwen2.5-3b-q4
+```
+
+In a separate terminal, run either agent with the matching config:
+
+```bash
+uv run python -m reactagenthlt.agents.standard configs/gemma2-2B-q4.json --stream
+uv run python -m reactagenthlt.agents.react configs/gemma2-2B-q4.json --stream
+```
+
 ## Agents (`reactagenthlt.agents`)
 
 The `agents` package separates action parsing, prompts, and agent loops:
@@ -59,6 +85,12 @@ react_agent = ReActAgent(
 result = react_agent.run("Your question", mode="focused_react")
 print(result.answer, result.termination)
 ```
+
+Run the interactive ReAct chat with `python -m reactagenthlt.agents.react
+<config>` (add `--stream` for live model output). The chat shows each model
+reply and the actual observations returned by the tools. It colors `Question:`,
+`Thought:`, `Action:`, `Observation:`, and `Answer:` in a terminal; set
+`NO_COLOR=1` for plain text.
 
 Supported actions:
 

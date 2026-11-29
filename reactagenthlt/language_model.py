@@ -24,7 +24,9 @@ DEFAULT_SAMPLING = {"temperature": 0.6, "top_k": 20, "top_p": 0.95}
 class TokenUsage:
     input_tokens: int  # newly supplied prompt tokens, including template framing
     output_tokens: int  # every token sampled by the model
-    cached_tokens: int = 0  # tokens reused from the KV cache; separate from input_tokens
+    cached_tokens: int = (
+        0  # tokens reused from the KV cache; separate from input_tokens
+    )
 
 
 @dataclass
@@ -34,10 +36,15 @@ class _AssistantTurn:
 
     @classmethod
     def remember(cls, prompt: str, messages: list[dict[str, str]], reply: str):
-        return cls(prompt, [m.copy() for m in messages] + [{"role": "assistant", "content": reply}])
+        return cls(
+            prompt,
+            [m.copy() for m in messages] + [{"role": "assistant", "content": reply}],
+        )
 
     def delta(
-        self, messages: list[dict[str, str]], render: Callable[[list[dict[str, str]]], str]
+        self,
+        messages: list[dict[str, str]],
+        render: Callable[[list[dict[str, str]]], str],
     ) -> tuple[str, bool] | None:
         """New prompt text and whether it can be appended to the saved IDs."""
         length = len(self.history)
@@ -46,9 +53,13 @@ class _AssistantTurn:
         # Find the assistant body without relying on text trimming or on the
         # tokenizer producing the same segmentation as the model did.
         marker = uuid4().hex
-        marked = messages[:length - 1] + [
-            {"role": "assistant", "content": marker},
-        ] + messages[length:]
+        marked = (
+            messages[: length - 1]
+            + [
+                {"role": "assistant", "content": marker},
+            ]
+            + messages[length:]
+        )
         prefix, found, suffix = render(marked).partition(marker)
         if found and marker not in suffix:
             return suffix, prefix == self.prompt
@@ -142,9 +153,13 @@ class LanguageModel:
         self._closing_token: int | None = None
 
     def _render(self, messages: list[dict[str, str]]) -> str:
-        return self.tokenizer.apply_chat_template(
-            messages, add_generation_prompt=True, tokenize=False,
-            **self.config.get("chat_template_kwargs", {}),
+        return str(
+            self.tokenizer.apply_chat_template(
+                messages,
+                add_generation_prompt=True,
+                tokenize=False,
+                **self.config.get("chat_template_kwargs", {}),
+            )
         )
 
     @torch.inference_mode()
@@ -183,14 +198,22 @@ class LanguageModel:
         self.reset_cache()  # do not retain stale state if generation fails
         prompt = self._render(messages)
         delta = turn.delta(messages, self._render) if turn is not None else None
-        extra = self.tokenizer.encode(delta[0], add_special_tokens=False) if delta is not None else []
+        extra = (
+            self.tokenizer.encode(delta[0], add_special_tokens=False)
+            if delta is not None
+            else []
+        )
         if extra and extra[0] == closing_token:
             extra = extra[1:]  # the model already emitted the template's closing token
         if delta is not None and delta[1] and sequence is not None:
             ids = torch.cat((sequence, sequence.new_tensor([extra])), dim=-1)
-            inputs = BatchEncoding({"input_ids": ids, "attention_mask": torch.ones_like(ids)})
+            inputs = BatchEncoding(
+                {"input_ids": ids, "attention_mask": torch.ones_like(ids)}
+            )
         else:
-            inputs = self.tokenizer(prompt, add_special_tokens=False, return_tensors="pt")
+            inputs = self.tokenizer(
+                prompt, add_special_tokens=False, return_tensors="pt"
+            )
             cache = None
         if not self.use_kv_cache:
             cache = None
@@ -210,10 +233,7 @@ class LanguageModel:
 
         # generate list of generation stopping criteria if some regex is encountered
         criteria = StoppingCriteriaList(
-            [
-                RegexStop(self.tokenizer, regex, prompt_length)
-                for regex in stop_criteria
-            ]
+            [RegexStop(self.tokenizer, regex, prompt_length) for regex in stop_criteria]
         )
 
         # The last sampled token generally has no KV entry yet. Transformers
@@ -233,8 +253,8 @@ class LanguageModel:
         )
 
         generated = outputs.sequences[0][prompt_length:]
-        output = self.tokenizer.decode(generated, skip_special_tokens=True)
-        output = output[:_stop_end(output, stop_criteria)]
+        output = str(self.tokenizer.decode(generated, skip_special_tokens=True))
+        output = output[: _stop_end(output, stop_criteria)]
         if strip_output:
             output = output.strip()
 
@@ -247,7 +267,7 @@ class LanguageModel:
         self._sequence = outputs.sequences
         self._turn = _AssistantTurn.remember(prompt, messages, output)
 
-        return output, TokenUsage(input_tokens, len(generated), cached_tokens)
+        return str(output), TokenUsage(input_tokens, len(generated), cached_tokens)
 
 
 class LlamaCppLanguageModel:
@@ -272,7 +292,9 @@ class LlamaCppLanguageModel:
             "base_url": self.base_url,
             "model": model,
             "max_new_tokens": max_new_tokens,
-            "sampling": dict(sampling) if sampling is not None else dict(DEFAULT_SAMPLING),
+            "sampling": dict(sampling)
+            if sampling is not None
+            else dict(DEFAULT_SAMPLING),
             "kv_cache": kv_cache,
         }
         self.use_kv_cache = bool(kv_cache)
@@ -298,7 +320,9 @@ class LlamaCppLanguageModel:
             return json.load(response)["prompt"]
 
     def _tokenize(self, text: str, *, add_special: bool) -> list[int]:
-        with self._post("/tokenize", {"content": text, "add_special": add_special}) as response:
+        with self._post(
+            "/tokenize", {"content": text, "add_special": add_special}
+        ) as response:
             return json.load(response)["tokens"]
 
     def generate(
@@ -320,7 +344,9 @@ class LlamaCppLanguageModel:
         if extra and extra[0] == closing_token:
             extra = extra[1:]
         append = bool(previous) and delta is not None and delta[1]
-        tokens = previous + extra if append else self._tokenize(prompt, add_special=True)
+        tokens = (
+            previous + extra if append else self._tokenize(prompt, add_special=True)
+        )
         payload: dict[str, Any] = {
             "prompt": tokens,
             "stream": True,
@@ -353,7 +379,9 @@ class LlamaCppLanguageModel:
                     continue
                 generated.extend(ids)
                 usage = TokenUsage(
-                    input_tokens=len(extra) if delta is not None else event["tokens_evaluated"],
+                    input_tokens=len(extra)
+                    if delta is not None
+                    else event["tokens_evaluated"],
                     output_tokens=event["tokens_predicted"],
                     cached_tokens=event["timings"]["cache_n"],
                 )

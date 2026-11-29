@@ -1,0 +1,6 @@
+{
+    "backend": "llama_cpp",
+    "base_url": "http://127.0.0.1:8080",
+    "model": "gemma2-2b-q4",
+    "max_new_tokens": 1024
+}
