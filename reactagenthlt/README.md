@@ -111,10 +111,23 @@ python -m reactagenthlt.evaluation configs/qwen2.5-3B.json \
 Use `--help` for all options. Results are saved as per-question CSVs in
 `results/` by default (ignored by git).
 
+Add `--perplexity` with a **Transformers** config to write two extra columns:
+`final_answer_perplexity` and `gold_answer_perplexity`. Both score only the
+answer text, conditioned on the same actual final-turn context up to the
+opening answer bracket. The gold answer is scored in a separate, cache-free
+pass and is never added to the agent's history. Both values are blank if the
+agent does not return a valid final answer. The current `llama_cpp` backend
+is not supported for this option.
+
+```bash
+uv run python -m reactagenthlt.evaluation configs/qwen2.5-3B.json \
+  --dataset gsm8k --mode react --n 10 --perplexity
+```
+
 Programmatic API:
 
 - `evaluate(model, dataset, k, budget, *, mode="react", n=None, seed=0,
-verbose=False)` → per-question `DataFrame` (live running metrics on progress
+verbose=False, perplexity=False)` → per-question `DataFrame` (live running metrics on progress
   bar; pass `verbose=True` / `--verbose` for one status row per question).
 - `summarize(df)` → aggregated metrics per `(model, dataset, mode, k, budget)`.
 - `save_results(df, directory=RESULTS_DIR)` → writes a timestamped CSV.

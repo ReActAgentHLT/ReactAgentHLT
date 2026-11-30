@@ -150,6 +150,7 @@ class LanguageModel:
         self._turn: _AssistantTurn | None = None
         self._cache: DynamicCache | None = None
         self._sequence: torch.Tensor | None = None
+        self._prompt_length = 0
         self._closing_token: int | None = None
 
     def _render(self, messages: list[dict[str, str]]) -> str:
@@ -265,9 +266,55 @@ class LanguageModel:
         if self.use_kv_cache:
             self._cache = outputs.past_key_values
         self._sequence = outputs.sequences
+        self._prompt_length = prompt_length
         self._turn = _AssistantTurn.remember(prompt, messages, output)
 
         return str(output), TokenUsage(input_tokens, len(generated), cached_tokens)
+
+    @torch.inference_mode()
+    def answer_perplexities(self, reply_prefix: str, *answers: str) -> tuple[float, ...]:
+        """Score answer text after the last generation's prompt and reply prefix.
+
+        The answers are independent continuations, not additions to chat history.
+        Tokenize them separately to exclude any token crossing the answer boundary.
+        """
+        if self._llama_client is not None:
+            raise NotImplementedError("Answer perplexity requires the Transformers backend.")
+        if self._sequence is None or not self._prompt_length:
+            raise RuntimeError("Generate a reply before scoring its answer.")
+
+        prompt = self._sequence[:, :self._prompt_length]
+        generated = self._sequence[0, self._prompt_length:]
+        # Preserve the sampled prefix IDs wherever they decode to the requested
+        # text. If a token straddles the boundary, encode just the leftover
+        # prefix text (for example an opening bracket), not the full history.
+        prefix_ids = []
+        if reply_prefix:
+            for length in range(len(generated), -1, -1):
+                decoded = self.tokenizer.decode(generated[:length], skip_special_tokens=True)
+                if reply_prefix.startswith(decoded):
+                    prefix_ids = generated[:length].tolist() + self.tokenizer.encode(
+                        reply_prefix[len(decoded):], add_special_tokens=False,
+                    )
+                    break
+        context = torch.cat((prompt, prompt.new_tensor([prefix_ids])), dim=-1)
+
+        perplexities = []
+        for answer in answers:
+            answer_ids = self.tokenizer.encode(answer, add_special_tokens=False)
+            if not answer_ids:
+                perplexities.append(float("nan"))
+                continue
+            target = context.new_tensor([answer_ids])
+            # Causal alignment: the final context position predicts the first
+            # answer token, and the last answer token need not be fed at all.
+            ids = torch.cat((context, target[:, :-1]), dim=-1)
+            logits = self.model(input_ids=ids, use_cache=False, logits_to_keep=len(answer_ids)).logits
+            loss = torch.nn.functional.cross_entropy(
+                logits[0, -len(answer_ids):].float(), target[0].to(logits.device),
+            )
+            perplexities.append(loss.exp().item())
+        return tuple(perplexities)
 
 
 class LlamaCppLanguageModel:

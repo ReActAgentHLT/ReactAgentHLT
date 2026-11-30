@@ -104,6 +104,17 @@ def score_run(result: RunResult, row: pd.Series, dataset: str) -> dict:
     return record
 
 
+def _answer_perplexities(model: LanguageModel, result: RunResult, gold: str) -> dict[str, float]:
+    final_ppl = gold_ppl = float("nan")
+    if result.answer is not None:
+        # The last step was a validated Finish. Its payload cannot contain
+        # brackets, so the last Finish[ marks the shared answer boundary.
+        reply = result.steps[-1].raw_output or ""
+        prefix, marker, _ = reply.rpartition("Finish[")
+        final_ppl, gold_ppl = model.answer_perplexities(prefix + marker, result.answer, gold.strip())
+    return {"final_answer_perplexity": final_ppl, "gold_answer_perplexity": gold_ppl}
+
+
 # Evaluation loop
 
 
@@ -117,6 +128,7 @@ def evaluate(
     n: int | None = None,
     seed: int = 0,
     verbose: bool = False,
+    perplexity: bool = False,
 ) -> pd.DataFrame:
     """
     Run the agent on `dataset` and return one row per question.
@@ -130,7 +142,10 @@ def evaluate(
         n: Evaluate a random sample of `n` questions (all if None).
         seed: Random seed of the sample.
         verbose: Print one status line per question with running metrics.
+        perplexity: Score the final and gold answer text (Transformers only).
     """
+    if perplexity and model.config.get("backend") == "llama_cpp":
+        raise ValueError("Answer perplexity requires a Transformers model config, not llama_cpp.")
     if dataset == "hotpotqa":
         data = load_hotpotqa(include_context=True)
     elif dataset == "gsm8k":
@@ -156,6 +171,8 @@ def evaluate(
     for done, (_, row) in enumerate(bar, start=1):
         result = agent.run(row["question"], mode=mode)
         scored = score_run(result, row, dataset)
+        if perplexity:
+            scored.update(_answer_perplexities(model, result, row["answer"]))
         records.append(config | scored)
 
         correct_sum += int(scored["correct"])
@@ -463,6 +480,7 @@ def main(
     parser.add_argument("--seed", type=int, default=0, help="question sampling seed (default: 0)")
     parser.add_argument("--output-dir", type=Path, default=output_dir, help="directory for per-question CSVs")
     parser.add_argument("--verbose", action="store_true", help="print per-question outcome and running metrics")
+    parser.add_argument("--perplexity", action="store_true", help="score the final and gold answers (Transformers only)")
     args = parser.parse_args(argv)
     if not 0 <= args.seed < 2**32:
         parser.error("--seed must be between 0 and 4294967295")
@@ -471,9 +489,12 @@ def main(
 
     budget = args.budget if args.budget is not None else DEFAULT_BUDGETS[args.dataset]
     model = load_model(args.model)
+    if args.perplexity and model.config.get("backend") == "llama_cpp":
+        parser.error("--perplexity requires a Transformers model config, not llama_cpp")
     frame = evaluate(
         model, args.dataset, args.k, budget,
         mode=args.mode, n=args.n, seed=args.seed, verbose=args.verbose,
+        perplexity=args.perplexity,
     )
     path = save_results(frame, args.output_dir)
     summary = summarize(frame)
