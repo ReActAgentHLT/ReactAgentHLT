@@ -9,6 +9,7 @@ from datetime import datetime
 from decimal import Decimal
 from itertools import count
 from pathlib import Path
+from textwrap import wrap
 
 import pandas as pd
 from tqdm import tqdm
@@ -90,6 +91,8 @@ def score_run(result: RunResult, row: pd.Series, dataset: str) -> dict:
         "input_tokens": tokens.input_tokens,
         "output_tokens": tokens.output_tokens,
     }
+    if "id" in row:
+        record["question_id"] = row["id"]
     if dataset == "hotpotqa":
         record.update(hotpotqa_scores(result.answer, row["answer"]))
         record["correct"] = record["f1"] >= F1_THRESHOLD
@@ -100,6 +103,10 @@ def score_run(result: RunResult, row: pd.Series, dataset: str) -> dict:
         ]
         record["searches"] = len(searches)
         record["gold_searches"] = sum(bool(docs & support) for docs in searches)
+        retrieved = set().union(*searches)
+        record["supporting_document_coverage"] = (
+            len(retrieved & support) / len(support) if support else float("nan")
+        )
     else:
         record["correct"] = gsm8k_correct(result.answer, row["answer"])
     return record
@@ -172,7 +179,6 @@ def evaluate(
     f1_sum = 0.0
     em_sum = 0.0
     failed_sum = 0
-    actions_sum = 0
 
     bar = tqdm(data.iterrows(), total=total, desc=f"{dataset} {mode}")
     for done, (_, row) in enumerate(bar, start=1):
@@ -184,9 +190,9 @@ def evaluate(
 
         correct_sum += int(scored["correct"])
         failed_sum += int(scored["failed_action"])
-        actions_sum += int(scored["actions"])
         status = "OK" if scored["correct"] else "WRONG"
-        fail_pct = 100 * failed_sum / actions_sum if actions_sum else 0.0
+        invalid_action_run_pct = 100 * failed_sum / done
+        invalid_status = f"invalid action runs={invalid_action_run_pct:.1f}%"
 
         if dataset == "hotpotqa":
             f1_sum += float(scored["f1"])
@@ -194,7 +200,7 @@ def evaluate(
             avg_f1 = 100 * f1_sum / done
             avg_em = 100 * em_sum / done
             bar.set_postfix_str(
-                f"last={status} | F1={avg_f1:.1f}% EM={avg_em:.1f}% | fail={fail_pct:.1f}%"
+                f"last={status} | F1={avg_f1:.1f}% EM={avg_em:.1f}% | {invalid_status}"
             )
             if verbose:
                 tqdm.write(
@@ -206,7 +212,7 @@ def evaluate(
         else:
             acc = 100 * correct_sum / done
             bar.set_postfix_str(
-                f"last={status} | acc={acc:.1f}% ({correct_sum}/{done}) | fail={fail_pct:.1f}%"
+                f"last={status} | acc={acc:.1f}% ({correct_sum}/{done}) | {invalid_status}"
             )
             if verbose:
                 tqdm.write(
@@ -252,7 +258,7 @@ def summarize(df: pd.DataFrame) -> pd.DataFrame:
         summary = dict(zip(CONFIG, values))
         summary.update(
             questions=len(runs),
-            failed_action_pct=100 * runs["failed_action"].sum() / runs["actions"].sum(),
+            invalid_action_run_pct=100 * runs["failed_action"].sum() / len(runs),
             seconds=runs["seconds"].mean(),
             input_tokens=runs["input_tokens"].mean(),
             output_tokens=runs["output_tokens"].mean(),
@@ -265,29 +271,140 @@ def summarize(df: pd.DataFrame) -> pd.DataFrame:
             summary["gold_search_pct"] = (
                 100 * runs["gold_searches"].sum() / searches if searches else float("nan")
             )
+            coverage = runs.get("supporting_document_coverage", pd.Series(dtype=float)).dropna()
+            summary["supporting_document_coverage_pct"] = 100 * coverage.mean()
+            summary["all_supporting_documents_pct"] = 100 * coverage.eq(1).mean()
         else:
             summary["accuracy"] = 100 * runs["correct"].mean()
         summaries.append(summary)
     return pd.DataFrame(summaries)
 
 
+def summarize_terminations(df: pd.DataFrame) -> pd.DataFrame:
+    """Count observed termination reasons as a percentage of all runs in each config."""
+    if df.empty or "termination" not in df:
+        return pd.DataFrame()
+    counts = df.groupby(CONFIG + ["termination"], sort=False).size().reset_index(name="runs")
+    totals = df.groupby(CONFIG, sort=False).size().reset_index(name="total")
+    counts = counts.merge(totals, on=CONFIG)
+    counts["runs_pct"] = 100 * counts["runs"] / counts.pop("total")
+    return counts
+
+
+def summarize_paired_outcomes(df: pd.DataFrame) -> pd.DataFrame:
+    """Pair ReAct modes by ID first, then by exact text if either ID is missing.
+
+    Text must be unique in each full mode. Unmatched and ambiguous counts
+    are counts of runs across both modes, mutually exclusive from each other.
+    """
+    if df.empty or "correct" not in df:
+        return pd.DataFrame()
+    config = [column for column in CONFIG if column != "mode"]
+    agents = df[df["mode"].isin(AGENT_MODES)].reset_index(drop=True)
+    ids = agents.reindex(columns=["question_id", "id"]).replace("", None)
+    agents = agents.assign(question_id=ids["question_id"].combine_first(ids["id"]))
+    summaries = []
+    for values, runs in agents.groupby(config, sort=False):
+        if runs["mode"].nunique() != 2:
+            continue
+        outcomes = {
+            (True, False): "focused_only_correct",
+            (False, True): "react_only_correct",
+            (True, True): "both_correct",
+            (False, False): "neither_correct",
+        }
+        summary = dict(zip(config, values)) | dict.fromkeys(outcomes.values(), 0)
+        matched = set()
+        ambiguous = set()
+
+        def pair(candidates: pd.DataFrame) -> None:
+            correct = candidates.set_index("mode")["correct"]
+            if correct.size == 2 and correct.notna().all():
+                outcome = (bool(correct["focused_react"]), bool(correct["react"]))
+                summary[outcomes[outcome]] += 1
+                matched.update(candidates.index)
+
+        for _, candidates in runs.groupby("question_id", sort=False):
+            if candidates["mode"].duplicated().any():
+                ambiguous.update(candidates.index)
+            else:
+                pair(candidates)
+
+        if "question" in runs:
+            used = matched | ambiguous
+            for _, candidates in runs.groupby("question", sort=False):
+                if candidates["question_id"].notna().all():
+                    continue
+                remaining = candidates.drop(index=[idx for idx in candidates.index if idx in used])
+                if not remaining["question_id"].isna().any():
+                    continue
+                if candidates["mode"].duplicated().any():
+                    ambiguous.update(remaining.index)
+                else:
+                    pair(remaining)
+
+        summaries.append(summary | {
+            "matched_questions": len(matched) // 2,
+            "unmatched_runs": len(runs) - len(matched) - len(ambiguous),
+            "ambiguous_runs": len(ambiguous),
+        })
+    columns = config + [
+        "matched_questions", "focused_only_correct", "react_only_correct",
+        "both_correct", "neither_correct", "unmatched_runs", "ambiguous_runs",
+    ]
+    return pd.DataFrame(summaries, columns=columns)
+
+
+def summary_companions(df: pd.DataFrame) -> dict[str, pd.DataFrame]:
+    """Build the applicable companion tables from per-question results."""
+    tables = {
+        "Termination breakdown": summarize_terminations(df),
+        "Paired ReAct vs Focused ReAct outcomes": summarize_paired_outcomes(df),
+    }
+    return {title: table for title, table in tables.items() if not table.empty}
+
+
 PERCENT_COLUMNS = {
     "failed_action_pct",
+    "invalid_action_run_pct",
     "accuracy",
     "em",
     "precision",
     "recall",
     "f1",
     "gold_search_pct",
+    "supporting_document_coverage_pct",
+    "all_supporting_documents_pct",
+    "runs_pct",
 }
 HEADER_LABELS = {
+    "actions_all": "Mean agent steps per run",
+    "actions_correct": "Mean agent steps per correct run",
+    "seconds": "Mean run time (s)",
+    "input_tokens": "Mean input tokens per run",
+    "output_tokens": "Mean output tokens per run",
+    "tool_calls": "Mean tool calls per run",
+    "repeated_tool_attempts": "Mean repeated tool attempts per run",
     "failed_action_pct": "failed_action (%)",
+    "invalid_action_run_pct": "Runs ending on invalid action (%)",
     "accuracy": "accuracy (%)",
-    "em": "em (%)",
-    "precision": "precision (%)",
-    "recall": "recall (%)",
-    "f1": "f1 (%)",
-    "gold_search_pct": "gold_search (%)",
+    "em": "Answer exact match (%)",
+    "precision": "Answer token precision (%)",
+    "recall": "Answer token recall (%)",
+    "f1": "Answer token F1 (%)",
+    "gold_search_pct": "Search calls hitting any supporting document (%)",
+    "supporting_document_coverage_pct": "Mean supporting document coverage (%)",
+    "all_supporting_documents_pct": "Questions retrieving all supporting documents (%)",
+    "termination": "Termination reason",
+    "runs": "Runs",
+    "runs_pct": "Runs (%)",
+    "matched_questions": "Matched questions",
+    "focused_only_correct": "Focused-only correct",
+    "react_only_correct": "ReAct-only correct",
+    "both_correct": "Both correct",
+    "neither_correct": "Neither correct",
+    "unmatched_runs": "Unmatched runs",
+    "ambiguous_runs": "Ambiguous runs",
 }
 
 
@@ -328,8 +445,10 @@ def _load_table_fonts(size: int = 16):
 def save_summary_png(
     summary: pd.DataFrame,
     path: str | Path = RESULTS_DIR / "summary.png",
+    *,
+    companions: dict[str, pd.DataFrame] | None = None,
 ) -> Path:
-    """Render a `summarize()` DataFrame into a crisp PNG table for sharing."""
+    """Render the summary and any companion tables into a PNG."""
     from PIL import Image, ImageDraw
 
     path = Path(path)
@@ -355,13 +474,20 @@ def save_summary_png(
             for _, row in ordered.iterrows()
         ]
         models = ordered["model"].tolist()
-        sections.append((str(dataset).upper(), columns, rows, models))
+        sections.append((f"{str(dataset).upper()} Evaluation Summary", columns, rows, models))
+    for title, table in (companions or {}).items():
+        columns = table.columns.tolist()
+        rows = [
+            [_format_cell(col, row[col]) for col in columns]
+            for _, row in table.iterrows()
+        ]
+        sections.append((title, columns, rows, table["model"].tolist()))
 
     pad_x, pad_y = 14, 9
     outer_pad = 24
     section_gap = 28
     title_height = 34
-    header_height = 36
+    header_line_height = 18
     row_height = 32
 
     measure = ImageDraw.Draw(Image.new("RGB", (1, 1)))
@@ -372,41 +498,48 @@ def save_summary_png(
 
     # Compute per-section column widths and overall canvas size.
     section_widths: list[list[int]] = []
+    section_headers: list[tuple[list[list[str]], int]] = []
     total_width = 0
     total_height = outer_pad
-    for _, columns, rows, _ in sections:
+    for title, columns, rows, _ in sections:
+        headers = [wrap(HEADER_LABELS.get(col, col), 19, break_long_words=False) for col in columns]
+        header_height = 2 * pad_y + header_line_height * max(map(len, headers))
+        section_headers.append((headers, header_height))
         widths = []
-        for idx, col in enumerate(columns):
-            w = text_width(HEADER_LABELS.get(col, col), bold_font)
+        for idx, lines in enumerate(headers):
+            w = max(text_width(line, bold_font) for line in lines)
             for row in rows:
                 w = max(w, text_width(row[idx], regular_font))
             widths.append(w + 2 * pad_x)
         section_widths.append(widths)
-        total_width = max(total_width, sum(widths) + 2 * outer_pad)
+        total_width = max(total_width, max(sum(widths), text_width(title, title_font)) + 2 * outer_pad)
         total_height += title_height + header_height + len(rows) * row_height + section_gap
     total_height = total_height - section_gap + outer_pad
 
     img = Image.new("RGB", (total_width, total_height), "#FFFFFF")
     draw = ImageDraw.Draw(img)
 
-    text_cols = {"model", "mode"}
+    text_cols = {"model", "dataset", "mode", "termination"}
     y = outer_pad
-    for (title, columns, rows, models), widths in zip(sections, section_widths):
+    for (title, columns, rows, models), widths, (headers, header_height) in zip(
+        sections, section_widths, section_headers
+    ):
         table_w = sum(widths)
         x0 = outer_pad
 
         # Section title
-        draw.text((x0, y + 4), f"{title} Evaluation Summary", fill="#111827", font=title_font)
+        draw.text((x0, y + 4), title, fill="#111827", font=title_font)
         y += title_height
 
         # Header row
         draw.rectangle([x0, y, x0 + table_w, y + header_height], fill="#1F2937")
         x = x0
-        for col, w in zip(columns, widths):
-            label = HEADER_LABELS.get(col, col)
-            tw = text_width(label, bold_font)
-            tx = x + pad_x if col in text_cols else x + w - pad_x - tw
-            draw.text((tx, y + pad_y), label, fill="#FFFFFF", font=bold_font)
+        for col, w, lines in zip(columns, widths, headers):
+            for index, line in enumerate(lines):
+                tw = text_width(line, bold_font)
+                tx = x + pad_x if col in text_cols else x + w - pad_x - tw
+                ty = y + pad_y + index * header_line_height
+                draw.text((tx, ty), line, fill="#FFFFFF", font=bold_font)
             x += w
         y += header_height
 
@@ -446,6 +579,8 @@ def save_summary(
     summary: pd.DataFrame,
     directory: str | Path = RESULTS_DIR,
     stem: str = "summary",
+    *,
+    companions: dict[str, pd.DataFrame] | None = None,
 ) -> tuple[Path, Path]:
     """Save an aggregated summary DataFrame as both CSV and PNG."""
     directory = Path(directory)
@@ -454,7 +589,7 @@ def save_summary(
     tmp_csv = csv_path.with_suffix(".tmp")
     summary.to_csv(tmp_csv, index=False)
     tmp_csv.replace(csv_path)
-    png_path = save_summary_png(summary, directory / f"{stem}.png")
+    png_path = save_summary_png(summary, directory / f"{stem}.png", companions=companions)
     return csv_path, png_path
 
 
@@ -505,8 +640,14 @@ def main(
     )
     path = save_results(frame, args.output_dir)
     summary = summarize(frame)
-    csv_path, png_path = save_summary(summary, args.output_dir, stem=f"{path.stem}_summary")
-    print(summary.round(3).to_string(index=False))
+    companions = summary_companions(frame)
+    csv_path, png_path = save_summary(
+        summary, args.output_dir, stem=f"{path.stem}_summary", companions=companions
+    )
+    print(summary.dropna(axis=1, how="all").rename(columns=HEADER_LABELS).round(3).to_string(index=False))
+    for title, table in companions.items():
+        print(f"\n{title}")
+        print(table.rename(columns=HEADER_LABELS).round(3).to_string(index=False))
     print(f"Saved {len(frame)} results to {path}")
     print(f"Saved summary to {csv_path} and {png_path}")
 

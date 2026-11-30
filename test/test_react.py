@@ -1,6 +1,6 @@
 import unittest
 from functools import partial
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pandas as pd
 import torch
@@ -8,9 +8,12 @@ from transformers import AutoModelForCausalLM, BatchEncoding, Gemma2Config, Qwen
 from transformers.generation import GenerateDecoderOnlyOutput
 
 from reactagenthlt.agents.prompts import PROMPTS
-from reactagenthlt.agents.react import ReActAgent, parse_action
+from reactagenthlt.agents.react import ReActAgent, StepTrace, parse_action
+from reactagenthlt.evaluation import (
+    evaluate, gsm8k_correct, hotpotqa_scores, score_run, summarize,
+    summarize_paired_outcomes, summarize_terminations,
+)
 from reactagenthlt.language_model import LanguageModel, TokenUsage
-from reactagenthlt.evaluation import gsm8k_correct, hotpotqa_scores, score_run, summarize
 from reactagenthlt.preprocessing import hotpotqa_corpus, hotpotqa_supporting_documents
 from reactagenthlt.tools import SearchEngine
 
@@ -566,10 +569,106 @@ class TestReActLoop(unittest.TestCase):
                       "recall": 0.0, "f1": 0.0, "searches": 0, "gold_searches": 0},
         ])
         summary = summarize(df).iloc[0]
-        self.assertEqual(summary["failed_action_pct"], 25.0)
+        self.assertEqual(summary["invalid_action_run_pct"], 50.0)
+        self.assertNotIn("failed_action_pct", summary.index)
+        self.assertTrue(pd.isna(summary["supporting_document_coverage_pct"]))
         self.assertEqual((summary["actions_all"], summary["actions_correct"]), (2.0, 3.0))
         self.assertEqual((summary["em"], summary["gold_search_pct"]), (50.0, 50.0))
         self.assertEqual((summary["seconds"], summary["input_tokens"]), (2.0, 15.0))
+
+    def test_live_invalid_action_rate_counts_runs(self):
+        data = pd.DataFrame({"question": ["First?", "Second?"], "answer": ["5", "5"]})
+        model = Mock(
+            config={"model": "m"},
+            generate=scripted_generator(
+                "Action: Calculate[2 + 3]", "Action: Finish[4]", "no action",
+            ),
+        )
+        with (
+            patch("reactagenthlt.evaluation.load_gsm8k", return_value=data),
+            patch("reactagenthlt.evaluation.SearchEngine"),
+            patch("reactagenthlt.evaluation.tqdm") as progress,
+        ):
+            bar = progress.return_value
+            bar.__iter__.return_value = data.iterrows()
+            results = evaluate(model, "gsm8k", k=2, budget=3)
+        self.assertEqual(results["actions"].tolist(), [2, 1])
+        self.assertIn("invalid action runs=50.0%", bar.set_postfix_str.call_args.args[0])
+        reasons = summarize_terminations(results).set_index("termination")
+        self.assertEqual(reasons["runs"].to_dict(), {"finished": 1, "missing_action": 1})
+        self.assertEqual(reasons["runs_pct"].to_dict(), {"finished": 50.0, "missing_action": 50.0})
+        self.assertFalse(results.iloc[0]["correct"])
+
+    def test_support_coverage_counts_distinct_documents_from_executed_searches(self):
+        row = pd.Series({
+            "id": "qa-1", "question": "Question?", "answer": "Rome",
+            "context": {"title": ["Rome", "Paris"], "sentences": [["Italy"], ["France"]]},
+            "supporting_facts": {"title": ["Rome", "Paris"]},
+        })
+        search = Mock(spec=SearchEngine)
+        search.search.return_value = pd.DataFrame({"document": ["Rome\n\nItaly\n"]})
+        result = ask_with_script(
+            row["question"],
+            scripted_generator("Action: Search[Rome]", "Action: Search[Italy]", "Action: Finish[Rome]"),
+            search_engine=search,
+        )
+        result.steps.append(StepTrace(action="Search", documents=["Paris\n\nFrance\n"], repeated=True))
+        repeated = score_run(result, row, "hotpotqa")
+        self.assertEqual(repeated["question_id"], "qa-1")
+        self.assertEqual(repeated["supporting_document_coverage"], 0.5)
+        self.assertEqual((repeated["searches"], repeated["gold_searches"]), (2, 2))
+
+        result.steps.append(StepTrace(action="Search", documents=["Paris\n\nFrance\n"], tool_called=True))
+        complete = score_run(result, row, "hotpotqa")
+        self.assertEqual(complete["supporting_document_coverage"], 1)
+        result.steps.clear()
+        no_retrieval = score_run(result, row, "hotpotqa")
+        self.assertEqual(no_retrieval["supporting_document_coverage"], 0)
+        row["supporting_facts"] = {"title": []}
+        no_gold = score_run(result, row, "hotpotqa")
+        self.assertTrue(pd.isna(no_gold["supporting_document_coverage"]))
+
+        config = {"model": "m", "dataset": "hotpotqa", "mode": "react", "k": 2, "budget": 9}
+        summary = summarize(pd.DataFrame([
+            config | scored for scored in (repeated, complete, no_retrieval, no_gold)
+        ])).iloc[0]
+        self.assertEqual(summary["supporting_document_coverage_pct"], 50)
+        self.assertAlmostEqual(summary["all_supporting_documents_pct"], 100 / 3)
+        self.assertEqual(summary["gold_search_pct"], 100)
+
+    def test_paired_outcomes_use_unique_ids_or_text_in_shuffled_results(self):
+        config = {"model": "m", "dataset": "gsm8k", "k": 2, "budget": 9}
+        runs = pd.DataFrame([
+            config | {"mode": mode, "question_id": question_id, "question": question, "correct": correct}
+            for mode, question_id, question, correct in [
+                ("react", "1", "Original prompt", False),
+                ("focused_react", "1", "Edited prompt", True),
+                ("react", "2", "Legacy prompt", True),
+                ("focused_react", None, "Legacy prompt", False),
+                ("react", None, "Both", True),
+                ("focused_react", None, "Both", True),
+                ("react", None, "Neither", False),
+                ("focused_react", None, "Neither", False),
+                ("react", None, "Duplicate", False),
+                ("react", None, "Duplicate", True),
+                ("focused_react", None, "Duplicate", True),
+                ("react", "3", "Conflicting IDs", False),
+                ("focused_react", "4", "Conflicting IDs", True),
+                ("focused_react", None, "Missing on ReAct", False),
+                ("focused_react", None, "Different budget", False),
+                ("react", "5", "Duplicate ID A", False),
+                ("react", "5", "Duplicate ID B", False),
+                ("focused_react", "5", "Duplicate ID C", True),
+            ]
+        ]).sample(frac=1, random_state=7)
+        runs.loc[runs["question"].eq("Different budget"), "budget"] = 8
+        result = summarize_paired_outcomes(runs).iloc[0]
+        self.assertEqual(result.to_dict(), config | {
+            "matched_questions": 4, "focused_only_correct": 1, "react_only_correct": 1,
+            "both_correct": 1, "neither_correct": 1, "unmatched_runs": 3, "ambiguous_runs": 6,
+        })
+        self.assertEqual(len(summarize_paired_outcomes(runs)), 1)
+        self.assertTrue(summarize_paired_outcomes(runs[runs["mode"] == "react"]).empty)
 
     def test_calculation_error_ends_the_run(self):
         """
