@@ -1,6 +1,8 @@
 """Run an agent over a dataset and collect per-question metrics in a DataFrame."""
 
 import argparse
+import json
+import math
 import re
 import string
 from collections import Counter
@@ -15,10 +17,15 @@ import pandas as pd
 from tqdm import tqdm
 
 from reactagenthlt.agents import ReActAgent
-from reactagenthlt.agents.prompts import PROMPTS
+from reactagenthlt.agents.prompts import PROMPTS, REITERATE
 from reactagenthlt.agents.react import AGENT_MODES, MODES, RunResult
-from reactagenthlt.language_model import LanguageModel
-from reactagenthlt.preprocessing import hotpotqa_supporting_documents, load_gsm8k, load_hotpotqa
+from reactagenthlt.language_model import LanguageModel, ScoringContextOverflow
+from reactagenthlt.preprocessing import (
+    hotpotqa_supporting_documents,
+    load_gsm_plus,
+    load_gsm8k,
+    load_hotpotqa,
+)
 from reactagenthlt.tools import SearchEngine
 
 
@@ -32,9 +39,12 @@ CONFIG = ["model", "dataset", "mode", "k", "budget"]
 # A HotpotQA answer counts as correct (for `actions_correct`) from this F1 on.
 F1_THRESHOLD = 0.5
 RESULTS_DIR = Path(__file__).resolve().parents[1] / "results"
-DEFAULT_BUDGETS = {"hotpotqa": 7, "gsm8k": 9}
+GSM_PLUS_DATASETS = {"gsm_plus", "gsm_plus_base"}
+GSM_PLUS_SAMPLE_SIZE = 500
+DEFAULT_BUDGETS = {"hotpotqa": 7, "gsm8k": 9, "gsm_plus": 9, "gsm_plus_base": 9}
 NUMBER = re.compile(r"-?\d+(?:\.\d+)?")
 THOUSANDS_COMMA = re.compile(r"(?<=\d),(?=\d{3}(?!\d))")
+ANSWER_ONLY = "Give only the final answer in plain text."
 
 
 # Answer scoring
@@ -86,6 +96,8 @@ def score_run(result: RunResult, row: pd.Series, dataset: str) -> dict:
         "prediction": result.answer,
         "termination": result.termination,
         "actions": len(result.steps),
+        "tool_calls": sum(step.tool_called for step in result.steps),
+        "repeated_tool_attempts": sum(step.repeated for step in result.steps),
         "failed_action": result.termination in FAILED_ACTIONS,
         "seconds": result.elapsed_seconds,
         "input_tokens": tokens.input_tokens,
@@ -123,6 +135,61 @@ def _answer_perplexities(model: LanguageModel, result: RunResult, gold: str) -> 
     return {"final_answer_perplexity": final_ppl, "gold_answer_perplexity": gold_ppl}
 
 
+def _gold_trajectory(
+    model: LanguageModel,
+    result: RunResult,
+    question: str,
+    gold: str,
+    system_prompts: list[dict[str, str]],
+) -> dict:
+    question = question.strip()
+    question_turn = f"Question: {question}\n"
+
+    def probe(context: list[dict[str, str]], pending: str) -> tuple[float, int]:
+        messages = [*context, {"role": "user", "content": pending + "\n" + ANSWER_ONLY}]
+        return model.answer_log_probability(messages, gold)
+
+    trajectory = []
+    trajectory_error = None
+    try:
+        prior, n_tokens = probe([], question_turn)
+        trajectory.append({
+            "index": 0, "action": None, "gold_ppl": math.exp(-prior / n_tokens), "gain_bits": 0.0,
+        })
+
+        context = list(system_prompts)
+        pending = question_turn
+        for step in result.steps:
+            if not step.tool_called or step.observation is None:
+                continue
+            # Replay the turns in ReActAgent.ask up to this observation. Focused
+            # ReAct adds REITERATE when it consumes the preceding user turn.
+            if result.mode == "focused_react":
+                pending += "\n" + REITERATE.format(question=question)
+            context.extend([
+                {"role": "user", "content": pending},
+                {"role": "assistant", "content": step.raw_output},
+            ])
+            pending = f"Observation: {step.observation}\n"
+            logprob, token_count = probe(context, pending)
+            trajectory.append({
+                "index": len(trajectory),
+                "action": step.action,
+                "gold_ppl": math.exp(-logprob / token_count),
+                "gain_bits": (logprob - prior) / math.log(2),
+            })
+    except ScoringContextOverflow:
+        trajectory_error = f"Scoring context exceeded at checkpoint {len(trajectory)}"
+
+    return {
+        "gold_trajectory": json.dumps(trajectory),
+        "prior_gold_ppl": trajectory[0]["gold_ppl"] if trajectory else float("nan"),
+        "final_gold_ppl": trajectory[-1]["gold_ppl"] if trajectory_error is None else float("nan"),
+        "final_gain_bits": trajectory[-1]["gain_bits"] if trajectory_error is None else float("nan"),
+        "trajectory_error": trajectory_error,
+    }
+
+
 # Evaluation loop
 
 
@@ -137,20 +204,24 @@ def evaluate(
     seed: int = 0,
     verbose: bool = False,
     perplexity: bool = False,
+    trajectory: bool = False,
 ) -> pd.DataFrame:
     """
     Run the agent on `dataset` and return one row per question.
 
     Parameters:
         model: A loaded language model (shared across evaluations).
-        dataset: "hotpotqa" (distractor validation) or "gsm8k" (test).
+        dataset: "hotpotqa", "gsm8k", "gsm_plus" (digit expansion), or
+            "gsm_plus_base" (the original questions paired with digit expansion).
         k: Number of paragraphs returned by each Search action.
         budget: Maximum number of ordinary model calls per question.
         mode: "react", "focused_react", "direct" or "cot".
-        n: Evaluate a random sample of `n` questions (all if None).
+        n: Evaluate a random sample of `n` questions (default: 500 for GSM-Plus
+            and its paired baseline, all questions for other datasets).
         seed: Random seed of the sample.
         verbose: Print one status line per question with running metrics.
         perplexity: Score the final and gold answer text (Transformers only).
+        trajectory: Score the gold answer at the question-only prior and after each observation.
     """
     if mode not in MODES:
         raise ValueError(f"Unknown mode {mode!r}")
@@ -160,8 +231,12 @@ def evaluate(
         data = load_hotpotqa(include_context=True)
     elif dataset == "gsm8k":
         data = load_gsm8k()
+    elif dataset in GSM_PLUS_DATASETS:
+        data = load_gsm_plus(original=dataset == "gsm_plus_base")
+        if n is None:
+            n = GSM_PLUS_SAMPLE_SIZE
     else:
-        raise ValueError(f"Unknown dataset {dataset!r}: use 'hotpotqa' or 'gsm8k'.")
+        raise ValueError(f"Unknown dataset {dataset!r}. Choose from {', '.join(DEFAULT_BUDGETS)}.")
     if n is not None:
         data = data.sample(n, random_state=seed)
 
@@ -184,8 +259,14 @@ def evaluate(
     for done, (_, row) in enumerate(bar, start=1):
         result = agent.ask(row["question"], mode=mode)
         scored = score_run(result, row, dataset)
+        if dataset in GSM_PLUS_DATASETS:
+            scored["pair_id"] = row["pair_id"]
         if perplexity:
             scored.update(_answer_perplexities(model, result, row["answer"]))
+        if trajectory:
+            scored.update(_gold_trajectory(
+                model, result, row["question"], row["answer"], agent.system_prompts,
+            ))
         records.append(config | scored)
 
         correct_sum += int(scored["correct"])
@@ -276,6 +357,11 @@ def summarize(df: pd.DataFrame) -> pd.DataFrame:
             summary["all_supporting_documents_pct"] = 100 * coverage.eq(1).mean()
         else:
             summary["accuracy"] = 100 * runs["correct"].mean()
+        for column in ("tool_calls", "repeated_tool_attempts"):
+            summary[column] = runs[column].mean() if column in runs else float("nan")
+        gains = runs.get("final_gain_bits", pd.Series(dtype=float))
+        summary["mean_final_gain_bits"] = gains.mean()
+        summary["scored_questions"] = gains.count()
         summaries.append(summary)
     return pd.DataFrame(summaries)
 
@@ -412,7 +498,7 @@ def _format_cell(column: str, value) -> str:
     """Format one summary table cell cleanly for PNG export."""
     if pd.isna(value):
         return "-"
-    if column in {"k", "budget", "questions"}:
+    if column in {"k", "budget", "questions", "scored_questions"}:
         return str(int(value))
     if isinstance(value, (int, float)):
         formatted = f"{value:.2f}".rstrip("0").rstrip(".")
@@ -457,7 +543,7 @@ def save_summary_png(
     mode_rank = {"direct": 0, "cot": 1, "react": 2, "focused_react": 3}
     title_font, bold_font, regular_font = _load_table_fonts(size=15)
 
-    # Split by dataset so HotpotQA and GSM8K each display only their relevant metrics.
+    # Each dataset section includes only the applicable metrics.
     sections: list[tuple[str, list[str], list[list[str]], list[str]]] = []
     for dataset, group in summary.groupby("dataset", sort=True):
         ordered = group.assign(
@@ -617,12 +703,19 @@ def main(
     parser.add_argument("--dataset", required=True, choices=DEFAULT_BUDGETS)
     parser.add_argument("--mode", choices=sorted(MODES), default="react")
     parser.add_argument("-k", "--k", type=positive_int, default=3, help="paragraphs per search (default: 3)")
-    parser.add_argument("--budget", type=positive_int, help="action budget (default: 7 for HotpotQA, 9 for GSM8K)")
-    parser.add_argument("--n", type=positive_int, help="sample size (default: evaluate the full split)")
+    parser.add_argument("--budget", type=positive_int, help="action budget (default: 7 for HotpotQA, 9 for math datasets)")
+    parser.add_argument(
+        "--n", type=positive_int,
+        help="sample size (default: 500 for GSM-Plus and its paired baseline, full split otherwise)",
+    )
     parser.add_argument("--seed", type=int, default=0, help="question sampling seed (default: 0)")
     parser.add_argument("--output-dir", type=Path, default=output_dir, help="directory for per-question CSVs")
     parser.add_argument("--verbose", action="store_true", help="print per-question outcome and running metrics")
     parser.add_argument("--perplexity", action="store_true", help="score the final and gold answers (Transformers only)")
+    parser.add_argument(
+        "--trajectory", action="store_true",
+        help="score the gold answer at the question-only prior and after each observation",
+    )
     args = parser.parse_args(argv)
     if not 0 <= args.seed < 2**32:
         parser.error("--seed must be between 0 and 4294967295")
@@ -636,7 +729,7 @@ def main(
     frame = evaluate(
         model, args.dataset, args.k, budget,
         mode=args.mode, n=args.n, seed=args.seed, verbose=args.verbose,
-        perplexity=args.perplexity,
+        perplexity=args.perplexity, trajectory=args.trajectory,
     )
     path = save_results(frame, args.output_dir)
     summary = summarize(frame)

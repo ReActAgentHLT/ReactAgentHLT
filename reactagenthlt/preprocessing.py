@@ -6,6 +6,7 @@ from tqdm import tqdm
 
 
 GSM8K_NUMBER = r"[+-]?(?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\.[0-9]+)?"
+GSM_PLUS_REVISION = "3b708db57b96a16e8e3368ed2956990c0809440e"
 
 
 def load_hotpotqa(
@@ -94,6 +95,25 @@ def load_gsm8k(
         ds["answer"] = answers.str.replace(",", "", regex=False)
 
     return ds
+
+
+def load_gsm_plus(*, original: bool = False) -> pd.DataFrame:
+    """Load the GSM-Plus digit expansion test pairs, selecting one side."""
+    data = cast(
+        pd.DataFrame,
+        load_dataset("qintongli/GSM-Plus", revision=GSM_PLUS_REVISION, split="test").to_pandas(),
+    )
+    fields = ["seed_question", "seed_answer"] if original else ["question", "answer"]
+    pairs = data.loc[data["perturbation_type"].eq("digit expansion"), fields].copy()
+    pairs.columns = ["question", "answer"]
+    if pairs.empty:
+        raise ValueError("GSM-Plus test split contains no digit expansion pairs.")
+    answers = pairs["answer"].astype("string").str.strip()
+    invalid = ~answers.str.fullmatch(GSM8K_NUMBER, na=False)
+    if invalid.any():
+        raise ValueError(f"Invalid GSM-Plus answers at test rows {pairs.index[invalid].tolist()}")
+    pairs["answer"] = answers.str.replace(",", "", regex=False)
+    return pairs.rename_axis("pair_id").reset_index()
 
 
 def _hotpotqa_documents(context):

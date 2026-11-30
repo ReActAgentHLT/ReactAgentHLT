@@ -1,7 +1,9 @@
 import json
+import math
 import re
 from dataclasses import dataclass
 from typing import Any, Callable, cast
+from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 from uuid import uuid4
 
@@ -19,6 +21,10 @@ from transformers import (
 )
 
 DEFAULT_SAMPLING = {"temperature": 0.6, "top_k": 20, "top_p": 0.95}
+
+
+class ScoringContextOverflow(RuntimeError):
+    """The trajectory scoring input exceeded the backend's context window."""
 
 
 @dataclass
@@ -318,16 +324,46 @@ class LanguageModel:
             if not answer_ids:
                 perplexities.append(float("nan"))
                 continue
-            target = context.new_tensor([answer_ids])
-            # Causal alignment: the final context position predicts the first
-            # answer token, and the last answer token need not be fed at all.
-            ids = torch.cat((context, target[:, :-1]), dim=-1)
-            logits = self.model(input_ids=ids, use_cache=False, logits_to_keep=len(answer_ids)).logits
-            loss = torch.nn.functional.cross_entropy(
-                logits[0, -len(answer_ids):].float(), target[0].to(logits.device),
-            )
+            loss = self._answer_loss(context, answer_ids)
             perplexities.append(loss.exp().item())
         return tuple(perplexities)
+
+    def _answer_loss(
+        self, context: torch.Tensor, answer_ids: list[int], reduction: str = "mean",
+    ) -> torch.Tensor:
+        target = context.new_tensor([answer_ids])
+        # The final context position predicts the first answer token.
+        ids = torch.cat((context, target[:, :-1]), dim=-1)
+        logits = self.model(
+            input_ids=ids, use_cache=False, logits_to_keep=len(answer_ids),
+        ).logits
+        return torch.nn.functional.cross_entropy(
+            logits[0, -len(answer_ids):].float(), target[0].to(logits.device),
+            reduction=reduction,
+        )
+
+    @torch.inference_mode()
+    def answer_log_probability(
+        self, messages: list[dict[str, str]], answer: str,
+    ) -> tuple[float, int]:
+        """Return the summed natural log probability and the number of answer tokens."""
+        if self._llama_client is not None:
+            return self._llama_client.answer_log_probability(messages, answer)
+
+        # Keep the assistant-generation boundary fixed by tokenizing the answer
+        # separately from the rendered chat.
+        answer_ids = self.tokenizer.encode(answer, add_special_tokens=False)
+        if not answer_ids:
+            raise ValueError("Cannot score an empty answer.")
+        context = self.tokenizer(
+            self._render(messages), add_special_tokens=False, return_tensors="pt",
+        )["input_ids"].to(self.model.device)
+        limit = getattr(self.model.config, "max_position_embeddings", None)
+        # The last answer token is predicted from the inputs and never fed in.
+        if isinstance(limit, int) and 0 < limit < context.shape[-1] + len(answer_ids) - 1:
+            raise ScoringContextOverflow("Scoring context window exceeded.")
+        loss = self._answer_loss(context, answer_ids, reduction="sum")
+        return -loss.item(), len(answer_ids)
 
 
 class LlamaCppLanguageModel:
@@ -384,6 +420,79 @@ class LlamaCppLanguageModel:
             "/tokenize", {"content": text, "add_special": add_special}
         ) as response:
             return json.load(response)["tokens"]
+
+    def _scoring_completion(self, payload: dict[str, Any]) -> dict[str, Any]:
+        try:
+            with self._post("/completion", payload) as response:
+                return json.load(response)
+        except HTTPError as error:
+            if error.code not in (400, 500):
+                raise
+            with error:
+                try:
+                    body = json.load(error)
+                except (json.JSONDecodeError, UnicodeDecodeError):
+                    body = None
+            detail = body.get("error") if isinstance(body, dict) else None
+            if isinstance(detail, dict):
+                kind = (error.code, detail.get("type"))
+                message = detail.get("message")
+                if (
+                    kind == (400, "exceed_context_size_error")
+                    or (kind, message) == (
+                        (400, "invalid_request_error"),
+                        "the request exceeds the available context size. "
+                        "try increasing the context size or enable context shift",
+                    )
+                    or (kind, message) == ((500, "server_error"), "Context size has been exceeded.")
+                ):
+                    raise ScoringContextOverflow("Scoring context window exceeded.") from error
+            raise
+
+    def answer_log_probability(
+        self, messages: list[dict[str, str]], answer: str,
+    ) -> tuple[float, int]:
+        answer_ids = self._tokenize(answer, add_special=False)
+        if not answer_ids:
+            raise ValueError("Cannot score an empty answer.")
+        prompt = self._tokenize(self._render(messages), add_special=True)
+        logprobs = []
+        for target in answer_ids:
+            # Bias selects this token only in the sampler. With pre-sampling
+            # probabilities the server reports its logprob from the raw logits,
+            # even when the target is absent from the top_logprobs list.
+            completion = self._scoring_completion({
+                "prompt": prompt,
+                "n_predict": 1,
+                "temperature": 0,
+                "logit_bias": [[target, 1_000_000]],
+                "n_probs": 1,
+                "post_sampling_probs": False,
+                "backend_sampling": False,
+                "cache_prompt": False,
+            })
+            if completion.get("truncated") is True:
+                raise ScoringContextOverflow("Scoring context window exceeded.")
+            if completion.get("tokens_evaluated") != len(prompt):
+                raise RuntimeError("llama-server did not evaluate the full scoring prompt.")
+            probabilities = completion.get("completion_probabilities", [])
+            if len(probabilities) != 1 or probabilities[0].get("id") != target:
+                raise RuntimeError("llama-server did not return the forced target token's probability.")
+            probability = probabilities[0]
+            logprob = probability.get("logprob")
+            top = probability.get("top_logprobs", [])
+            best = top[0].get("logprob") if len(top) == 1 else None
+            # llama-server serializes softmax underflow as the lowest float32.
+            if (
+                not isinstance(logprob, (int, float))
+                or not -3.4028234663852886e38 < logprob <= 0
+                or not isinstance(best, (int, float))
+                or not logprob <= best <= 0
+            ):
+                raise RuntimeError("llama-server did not return a valid pre-sampling target logprob.")
+            logprobs.append(logprob)
+            prompt.append(target)
+        return math.fsum(logprobs), len(answer_ids)
 
     def generate(
         self,

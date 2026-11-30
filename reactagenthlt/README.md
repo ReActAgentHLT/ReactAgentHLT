@@ -119,6 +119,64 @@ python -m reactagenthlt.evaluation configs/qwen2.5-3B.json \
 Use `--help` for all options. Results are saved as per-question CSVs in
 `results/` by default (ignored by git).
 
+### Paired ReAct vs Focused ReAct report from saved runs
+
+Use the per-question CSVs from one ReAct run and one Focused ReAct run.
+Matching requires the same model, dataset, `k`, and budget. Use the same
+question sample in both runs to maximize matches. Replace the two input
+paths with your saved files and run this from the repository root.
+
+```bash
+python - <<'PY'
+import pandas as pd
+
+from reactagenthlt.evaluation import save_summary, summarize, summary_companions
+
+runs = pd.concat(
+    [pd.read_csv("results/react.csv"), pd.read_csv("results/focused_react.csv")],
+    ignore_index=True,
+)
+summary = summarize(runs)
+companions = summary_companions(runs)
+paired = companions.get("Paired ReAct vs Focused ReAct outcomes")
+if paired is not None:
+    print(paired.to_string(index=False))
+else:
+    print("No paired outcomes. Check the modes and run settings.")
+csv_path, png_path = save_summary(
+    summary, directory="results", stem="paired_report", companions=companions,
+)
+print(f"Saved {csv_path} and {png_path}")
+PY
+```
+
+The CSV contains the aggregate metrics for both modes. The PNG also
+includes the termination breakdown and paired outcomes.
+
+### Paired GSM-Plus digit expansion
+
+`gsm_plus` evaluates the expanded questions from the published GSM-Plus
+`digit expansion` test subset. `gsm_plus_base` evaluates their original
+GSM8K questions. Both default to 500 of the 1,319 pairs. Use the same
+`--seed` and sample size in all runs to select the same pairs. The
+`pair_id` column is the zero-based row index in the pinned GSM-Plus test
+split and can be used to join results across datasets and modes.
+
+```bash
+for dataset in gsm_plus_base gsm_plus; do
+  for mode in cot react; do
+    python -m reactagenthlt.evaluation configs/qwen2.5-3B.json \
+      --dataset "$dataset" --mode "$mode" --seed 0
+  done
+done
+```
+
+The loader uses the published questions and numerical answers from
+[GSM-Plus](https://huggingface.co/datasets/qintongli/GSM-Plus). Both conditions
+use the GSM8K accuracy metric.
+
+### Optional answer diagnostics
+
 Add `--perplexity` with a **Transformers** config to write two extra columns:
 `final_answer_perplexity` and `gold_answer_perplexity`. Both score only the
 answer text, conditioned on the same actual final-turn context up to the
@@ -132,10 +190,36 @@ uv run python -m reactagenthlt.evaluation configs/qwen2.5-3B.json \
   --dataset gsm8k --mode react --n 10 --perplexity
 ```
 
+Add `--trajectory` with a **Transformers** or **llama_cpp** config to score the
+gold answer from a shared question-only prior and after each observed tool
+call. The evaluation replays the recorded messages after each run and
+appends the same answer-only instruction at every checkpoint. The
+`gold_trajectory` CSV cell is a JSON array with `index`, `action`,
+`gold_ppl`, and cumulative `gain_bits`. Index 0 is the prior. The CSV also
+includes `prior_gold_ppl`, `final_gold_ppl`, and `final_gain_bits`. The
+evaluation keeps completed checkpoints and records the failed checkpoint in
+`trajectory_error` if scoring exceeds the context window. Final PPL and gain
+are blank for that question.
+
+The summary reports `mean_final_gain_bits` and `scored_questions`, including
+unfinished runs with valid scores.
+
+For GGUF, trajectory scoring uses the native `/completion` API and issues
+one cache-disabled request per gold token at each checkpoint. The build must
+return the forced token's ID and pre-sampling `logprob` in
+`completion_probabilities`. This was verified with stock llama-server
+b12864. The scorer raises an error if the server cannot supply a valid
+target log probability.
+
+```bash
+uv run python -m reactagenthlt.evaluation configs/qwen2.5-3B-q4.json \
+  --dataset gsm8k --mode focused_react --n 10 --trajectory
+```
+
 Programmatic API:
 
 - `evaluate(model, dataset, k, budget, *, mode="react", n=None, seed=0,
-verbose=False, perplexity=False)` → per-question `DataFrame` (live running metrics on progress
+verbose=False, perplexity=False, trajectory=False)` → per-question `DataFrame` (live running metrics on progress
   bar; pass `verbose=True` / `--verbose` for one status row per question).
 - `summarize(df)` → aggregated metrics per `(model, dataset, mode, k, budget)`.
 - `save_results(df, directory=RESULTS_DIR)` → writes a timestamped CSV.
@@ -144,12 +228,13 @@ verbose=False, perplexity=False)` → per-question `DataFrame` (live running met
 
 Metrics per question:
 
-- Common: `actions`, `failed_action`, `seconds`, `input_tokens` (new prompt
-  material only), `output_tokens`, `correct`.
+- Common: `actions`, `tool_calls`, `repeated_tool_attempts`, `failed_action`,
+  `seconds`, `input_tokens` (new prompt material only), `output_tokens`, `correct`.
+  The summary reports per-question means for both tool counts.
 - HotpotQA: `em`, `precision`, `recall`, `f1` (official normalization; `correct`
   when `f1 >= 0.5`), `searches`, `gold_searches`.
-- GSM8K: numerical match on the last number in the prediction (with thousands
-  commas stripped).
+- GSM8K and GSM-Plus: numerical match on the last number in the prediction
+  (with thousands commas stripped).
 
 ## Preprocessing (`reactagenthlt.preprocessing`)
 
@@ -158,6 +243,9 @@ Metrics per question:
   when `include_context=True`).
 - `load_gsm8k(setting="main", train=False, reasoning=False)` → `DataFrame` with
   `question`, `answer` (parsed after `####` unless `reasoning=True`).
+- `load_gsm_plus(original=False)` → `DataFrame` with `pair_id`, `question`,
+  and `answer` for the digit expansion subset. Set `original=True` for the
+  paired GSM8K questions.
 - `hotpotqa_corpus(rows=None)` → deduplicated `DataFrame` of `title`, `content`,
   `document`.
 - `hotpotqa_supporting_documents(row)` → set of gold supporting passages for a

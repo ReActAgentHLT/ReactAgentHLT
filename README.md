@@ -19,7 +19,7 @@ pip install -e .
 - `reactagenthlt/language_model.py` — `LanguageModel` and `TokenUsage` wrapper.
 - `reactagenthlt/agents/` — `BaseAgent`, `StandardAgent`, `ReActAgent`, `parsing.py`, `prompts.py`.
 - `reactagenthlt/tools/` — `SearchEngine` (BM25 / dense) and `Calculator`.
-- `reactagenthlt/preprocessing.py` — HotpotQA and GSM8K loaders and corpus builder.
+- `reactagenthlt/preprocessing.py` — HotpotQA, GSM8K, and GSM-Plus loaders and corpus builder.
 - `reactagenthlt/evaluation.py` — Benchmark runner, scoring, and summary aggregation.
 - `notebooks/` — Exploratory dataset and retrieval notebooks.
 - `test/` — Unit and integration tests.
@@ -31,6 +31,10 @@ Run an evaluation from the repository root:
 ```bash
 python -m reactagenthlt.evaluation configs/qwen2.5-3B.json --dataset hotpotqa --mode focused_react --k 3 --budget 7 --n 100 --seed 0
 ```
+
+For paired large-number evaluations, use `--dataset gsm_plus` for digit
+expansion and `--dataset gsm_plus_base` for the matching GSM8K originals.
+Both default to a 500-pair sample with the same seed.
 
 Run the test suite:
 

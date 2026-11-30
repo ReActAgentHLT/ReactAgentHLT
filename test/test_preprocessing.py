@@ -6,7 +6,13 @@ from unittest.mock import Mock, patch
 import pandas as pd
 from pandas.testing import assert_frame_equal
 
-from reactagenthlt.preprocessing import hotpotqa_corpus, load_gsm8k, load_hotpotqa
+from reactagenthlt.preprocessing import (
+    GSM_PLUS_REVISION,
+    hotpotqa_corpus,
+    load_gsm_plus,
+    load_gsm8k,
+    load_hotpotqa,
+)
 
 
 def dataset_split(frame):
@@ -102,6 +108,33 @@ class TestGSM8K(unittest.TestCase):
         load_dataset.return_value = {"test": dataset_split(pd.DataFrame({"question": ["Q"]}))}
         with self.assertRaises(KeyError):
             load_gsm8k()
+
+
+class TestGSMPlus(unittest.TestCase):
+    @patch("reactagenthlt.preprocessing.load_dataset")
+    def test_selects_both_sides_of_the_same_digit_expansion_pairs(self, load_dataset):
+        frame = pd.DataFrame({
+            "perturbation_type": ["digit expansion", "numerical substitution", "digit expansion"],
+            "question": ["Expanded A", "Other", "Expanded B"],
+            "answer": ["1,500.25", "7", "300"],
+            "seed_question": ["Original A", "Original Z", "Original B"],
+            "seed_answer": ["15", "7", "3"],
+        })
+        load_dataset.return_value = dataset_split(frame)
+
+        assert_frame_equal(load_gsm_plus(), pd.DataFrame({
+            "pair_id": [0, 2],
+            "question": ["Expanded A", "Expanded B"],
+            "answer": pd.Series(["1500.25", "300"], dtype="string"),
+        }))
+        assert_frame_equal(load_gsm_plus(original=True), pd.DataFrame({
+            "pair_id": [0, 2],
+            "question": ["Original A", "Original B"],
+            "answer": pd.Series(["15", "3"], dtype="string"),
+        }))
+        load_dataset.assert_called_with(
+            "qintongli/GSM-Plus", revision=GSM_PLUS_REVISION, split="test",
+        )
 
 
 if __name__ == "__main__":
