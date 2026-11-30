@@ -63,14 +63,16 @@ reactagenthlt.agents.standard <config>`).
   `normalize_tool_argument`, `truncate_after_action`): strict parser for
   `Action: Name[arg]` (ReAct modes) and `Finish[answer]` (Direct / CoT
   baselines).
-- `prompts.py`: few-shot prompts for `direct`, `cot`, `react`, and Focused ReAct
-  (`REITERATE`, `FORCE_FINISH`).
-- `react.py` (`ReActAgent`, `run_react`, `RunResult`, `StepTrace`): runs the
-  strict ReAct / Focused ReAct loop and baselines.
+- `prompts.py`: `PROMPTS` provides presets for all four modes. Each uses the
+  same four examples: two factual QA and two math problems. Focused ReAct
+  shares the ReAct preset and adds interventions (`REITERATE`, `FORCE_FINISH`).
+- `react.py` (`ReActAgent`, `RunResult`, `StepTrace`): `ask()` runs the chosen
+  controller and returns the answer, token usage, timing, and full trace.
 
 ```python
 from reactagenthlt import LanguageModel
 from reactagenthlt.agents import ReActAgent, StandardAgent
+from reactagenthlt.agents.prompts import PROMPTS
 from reactagenthlt.tools import Calculator, SearchEngine
 
 model = LanguageModel("configs/qwen2.5-3B.json")
@@ -82,7 +84,8 @@ react_agent = ReActAgent(
     search_engine=SearchEngine(kind="sparse", search_by="document", top_k=3),
     calculator=Calculator(),
 )
-result = react_agent.run("Your question", mode="focused_react")
+react_agent.add_system_prompt(PROMPTS["focused_react"])
+result = react_agent.ask("Your question", mode="focused_react")
 print(result.answer, result.termination)
 ```
 
@@ -90,7 +93,12 @@ Run the interactive ReAct chat with `python -m reactagenthlt.agents.react
 <config>` (add `--stream` for live model output). The chat shows each model
 reply and the actual observations returned by the tools. It colors `Question:`,
 `Thought:`, `Action:`, `Observation:`, and `Answer:` in a terminal; set
-`NO_COLOR=1` for plain text.
+`NO_COLOR=1` for plain text. Use `--mode` to choose `react` (default),
+`focused_react`, `direct`, or `cot`. The CLI and evaluator install the matching
+system prompt. In Python, choose a preset or pass your own instructions to
+`add_system_prompt()`; `mode` only selects the controller and output parser.
+Use `-k N` or `--k N` to set the number of paragraphs returned by each
+`Search` action (default: 4).
 
 Supported actions:
 

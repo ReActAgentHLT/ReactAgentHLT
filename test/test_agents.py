@@ -7,6 +7,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
+from jinja2 import TemplateError
+
 from reactagenthlt.agents import (
     BaseAgent,
     LanguageModel,
@@ -16,6 +18,7 @@ from reactagenthlt.agents import (
     StandardAgent,
     TokenUsage,
 )
+from reactagenthlt.agents.prompts import PROMPTS
 from reactagenthlt.tools import Calculator, SearchEngine
 
 
@@ -104,10 +107,12 @@ class TestAgents(unittest.TestCase):
             ("Action: Calculate[2 + 3]", TokenUsage(5, 2)),
             ("Action: Finish[5]", TokenUsage(9, 3)),
         ]
-        agent = ReActAgent(self.model, calculator=calculator, task="gsm8k")
+        agent = ReActAgent(self.model, calculator=calculator)
+        agent.add_system_prompt(PROMPTS["react"])
 
         response = agent.ask("What is 2 + 3?")
 
+        self.assertIsInstance(response, Response)
         self.assertEqual(agent.max_steps, 9)
         self.assertEqual(response.output, "5")
         self.assertEqual(response.token_usage, TokenUsage(14, 5))
@@ -122,7 +127,7 @@ class TestAgents(unittest.TestCase):
             ("Action: Finish[5]", TokenUsage(5, 2)),
             ("Action: Finish[6]", TokenUsage(5, 2)),
         ]
-        agent = ReActAgent(self.model, task="gsm8k")
+        agent = ReActAgent(self.model)
         agent.add_system_prompt("You are careful.")
 
         agent.ask("What is 2 + 3?")
@@ -131,11 +136,27 @@ class TestAgents(unittest.TestCase):
         messages = self.model.generate.call_args.args[0]
         self.assertEqual(messages[0], {"role": "system", "content": "You are careful."})
         self.assertEqual([m["role"] for m in messages], ["system", "user"])
-        self.assertIn("What is 3 + 3?", messages[1]["content"])
+        self.assertEqual(messages[1]["content"], "Question: What is 3 + 3?\n")
         self.assertEqual(len(agent.system_prompts), 1)
 
+    def test_system_prompt_is_preserved_for_templates_without_system_role(self):
+        model = LanguageModel.__new__(LanguageModel)
+        model.config = {}
+        model.tokenizer = Mock()
+        model.tokenizer.apply_chat_template.side_effect = [TemplateError("System role not supported"), "rendered"]
+        messages = [
+            {"role": "system", "content": PROMPTS["react"]},
+            {"role": "system", "content": "Additional instruction."},
+            {"role": "user", "content": "Question: What is 2 + 3?\n"},
+        ]
+        self.assertEqual(model._render(messages), "rendered")
+        merged = model.tokenizer.apply_chat_template.call_args.args[0]
+        self.assertEqual(merged, [{
+            "role": "user", "content": PROMPTS["react"] + "\n\nAdditional instruction.\n\nQuestion: What is 2 + 3?\n",
+        }])
+        self.assertEqual([message["role"] for message in messages], ["system", "system", "user"])
+
     def test_react_modes_stop_generation_after_the_action(self):
-        agent = ReActAgent(self.model, task="gsm8k")
         for mode, reply in [
             ("react", "Action: Finish[5]"),
             ("focused_react", "Action: Finish[5]"),
@@ -144,20 +165,23 @@ class TestAgents(unittest.TestCase):
         ]:
             with self.subTest(mode=mode):
                 self.model.generate.side_effect = [(reply, TokenUsage(5, 2))]
-                result = agent.run("What is 2 + 3?", mode=mode)
+                agent = ReActAgent(self.model)
+                agent.add_system_prompt(PROMPTS[mode])
+                result = agent.ask("What is 2 + 3?", mode=mode)
                 kwargs = self.model.generate.call_args.kwargs
                 self.assertEqual(len(kwargs["stop_criteria"]), 1)
                 self.assertEqual((result.termination, result.answer), ("finished", "5"))
 
-    def test_focused_react_run_returns_trace_after_a_repeat(self):
+    def test_focused_react_ask_returns_trace_after_a_repeat(self):
         self.model.generate.side_effect = [
             ("Action: Calculate[2 + 3]", TokenUsage(5, 2)),
             ("Action: Calculate[2 + 3]", TokenUsage(9, 2)),
             ("Action: Finish[5]", TokenUsage(14, 3)),
         ]
-        agent = ReActAgent(self.model, task="gsm8k", max_steps=2)
+        agent = ReActAgent(self.model, max_steps=2)
+        agent.add_system_prompt(PROMPTS["focused_react"])
 
-        result = agent.run("What is 2 + 3?", mode="focused_react")
+        result = agent.ask("What is 2 + 3?", mode="focused_react")
 
         self.assertEqual(result.termination, "forced_finish")
         self.assertEqual(result.answer, "5")

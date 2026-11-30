@@ -7,7 +7,8 @@ import torch
 from transformers import AutoModelForCausalLM, BatchEncoding, Gemma2Config, Qwen2Config
 from transformers.generation import GenerateDecoderOnlyOutput
 
-from reactagenthlt.agents.react import ReActAgent, parse_action, run_react
+from reactagenthlt.agents.prompts import PROMPTS
+from reactagenthlt.agents.react import ReActAgent, parse_action
 from reactagenthlt.language_model import LanguageModel, TokenUsage
 from reactagenthlt.evaluation import gsm8k_correct, hotpotqa_scores, score_run, summarize
 from reactagenthlt.preprocessing import hotpotqa_corpus, hotpotqa_supporting_documents
@@ -18,19 +19,41 @@ def scripted_generator(*outputs):
     return Mock(side_effect=[(text, TokenUsage(5, 2)) for text in outputs])
 
 
+def ask_with_script(question, generate, *, mode="react", **kwargs):
+    agent = ReActAgent(Mock(generate=generate), **kwargs)
+    agent.add_system_prompt(PROMPTS[mode])
+    return agent.ask(question, mode=mode)
+
+
 class TestExperimentRules(unittest.TestCase):
+    def test_prompts_share_example_questions_and_answers(self):
+        questions = answers = None
+        for mode, prompt in PROMPTS.items():
+            with self.subTest(mode=mode):
+                example_questions = [line for line in prompt.splitlines() if line.startswith("Question: ")]
+                example_answers = [line.removeprefix("Action: ") for line in prompt.splitlines()
+                                   if line.startswith(("Finish[", "Action: Finish["))]
+                self.assertEqual(len(example_questions), 4)
+                self.assertEqual(len(example_answers), 4)
+                if questions is None:
+                    questions, answers = example_questions, example_answers
+                self.assertEqual(example_questions, questions)
+                self.assertEqual(example_answers, answers)
+
     def test_baselines_are_closed_book(self):
         for mode, text in [("direct", "Finish[Rome]"), ("cot", "It is in Italy.\nFinish[Rome]")]:
             with self.subTest(mode=mode):
                 generate = scripted_generator(text)
                 search = Mock(spec=SearchEngine)
-                result = run_react(
-                    "What is the capital of Italy?", generate, task="hotpotqa",
-                    mode=mode, search_engine=search,
+                result = ask_with_script(
+                    "What is the capital of Italy?", generate, mode=mode, search_engine=search,
                 )
-                prompt = generate.call_args.args[0][0]["content"]
-                self.assertTrue(prompt.endswith("Question: What is the capital of Italy?\n"))
-                self.assertNotIn("Search[", prompt)
+                messages = generate.call_args.args[0]
+                self.assertEqual(messages, [
+                    {"role": "system", "content": PROMPTS[mode]},
+                    {"role": "user", "content": "Question: What is the capital of Italy?\n"},
+                ])
+                self.assertNotIn("Search[", messages[0]["content"])
                 search.search.assert_not_called()
                 self.assertEqual(
                     hotpotqa_scores(result.answer, "the Rome!"),
@@ -46,12 +69,12 @@ class TestExperimentRules(unittest.TestCase):
                     "Action: Calculate[2 + 3]",
                     "Action: Finish[+5.00]",
                 )
-                result = run_react("What is 2 + 3?", generate, task="gsm8k", mode=mode)
+                result = ask_with_script("What is 2 + 3?", generate, mode=mode)
                 history = [call.args[0] for call in generate.call_args_list]
                 prompts = [messages[-1]["content"] for messages in history]
                 self.assertEqual(
                     [message["role"] for message in history[-1]],
-                    ["user", "assistant"] * 3 + ["user"],
+                    ["system"] + ["user", "assistant"] * 3 + ["user"],
                 )
                 forced = mode == "focused_react"
                 self.assertEqual("Original question:" in prompts[0], forced)
@@ -74,7 +97,7 @@ class TestExperimentRules(unittest.TestCase):
     def test_default_budget_and_extra_finish_call(self):
         outputs = [f"Action: Calculate[{n}+1]" for n in range(9)]
         generate = scripted_generator(*outputs)
-        result = run_react("Question?", generate, task="gsm8k", mode="focused_react")
+        result = ask_with_script("Question?", generate, mode="focused_react")
         self.assertEqual(result.termination, "budget_exhausted")
         self.assertEqual(generate.call_count, 9)
         self.assertFalse(gsm8k_correct(result.answer, "1"))
@@ -83,7 +106,7 @@ class TestExperimentRules(unittest.TestCase):
         search.search.return_value = pd.DataFrame({"document": ["Evidence"]})
         outputs = [f"Action: Search[item {n}]" for n in range(6)]
         generate = scripted_generator(*outputs, "Action: Search[ITEM, 0!]", "Action: Finish[Rome]")
-        result = run_react("Question?", generate, task="hotpotqa", mode="focused_react", search_engine=search)
+        result = ask_with_script("Question?", generate, mode="focused_react", search_engine=search)
         self.assertEqual(result.termination, "forced_finish")
         self.assertEqual(generate.call_count, 8)
         self.assertEqual(search.search.call_count, 6)
@@ -105,7 +128,7 @@ class TestExperimentRules(unittest.TestCase):
         for text, reason in examples.items():
             with self.subTest(reason=reason, text=text):
                 generate = scripted_generator(text, "Action: Finish[5]")
-                result = run_react("Question?", generate, task="gsm8k", mode="focused_react")
+                result = ask_with_script("Question?", generate, mode="focused_react")
                 self.assertEqual(result.termination, reason)
                 self.assertEqual(result.steps[0].raw_output, text)
                 self.assertEqual(generate.call_count, 1)
@@ -121,7 +144,7 @@ class TestExperimentRules(unittest.TestCase):
             "Action: Calculate[1000000/2000 + 1000.5]",
             "Action: Finish[1,500.5]",
         )
-        result = run_react("Question?", generate, task="gsm8k", mode="focused_react")
+        result = ask_with_script("Question?", generate, mode="focused_react")
         self.assertEqual(result.steps[0].raw_argument, "1,000,000 / 2,000 + 1,000.5")
         self.assertEqual(result.steps[0].argument, "1000000 / 2000 + 1000.5")
         self.assertEqual(result.steps[0].observation, "1500.5")
@@ -131,7 +154,7 @@ class TestExperimentRules(unittest.TestCase):
         for expression in ("1,0000 + 1", "12,34 + 1", "12345,678 + 1", "0.5,000 + 1"):
             with self.subTest(expression=expression):
                 generate = scripted_generator(f"Action: Calculate[{expression}]")
-                result = run_react("Question?", generate, task="gsm8k")
+                result = ask_with_script("Question?", generate)
                 self.assertEqual(result.termination, "invalid_tool_input")
 
     def test_forced_reply_cannot_request_a_tool_or_recover(self):
@@ -142,7 +165,7 @@ class TestExperimentRules(unittest.TestCase):
         ]:
             with self.subTest(reply=reply):
                 generate = scripted_generator("Action: Calculate[1+1]", "Action: Calculate[1+1]", reply)
-                result = run_react("Question?", generate, task="gsm8k", mode="focused_react")
+                result = ask_with_script("Question?", generate, mode="focused_react")
                 self.assertEqual(result.termination, reason)
                 self.assertTrue(result.steps[-1].forced)
                 self.assertEqual(sum(s.tool_called for s in result.steps), 1)
@@ -150,14 +173,14 @@ class TestExperimentRules(unittest.TestCase):
     def test_infrastructure_failures_are_not_failed_actions(self):
         row = pd.Series({"question": "Question?", "answer": "1"})
         generate = Mock(side_effect=OSError("model unavailable"))
-        result = run_react("Question?", generate, task="gsm8k")
+        result = ask_with_script("Question?", generate)
         self.assertEqual(result.termination, "model_error")
         self.assertFalse(score_run(result, row, "gsm8k")["failed_action"])
 
         search = Mock(spec=SearchEngine)
         search.search.side_effect = ValueError("index unavailable")
         generate = scripted_generator("Action: Search[  A Test!  ]")
-        result = run_react("Question?", generate, task="hotpotqa", search_engine=search)
+        result = ask_with_script("Question?", generate, search_engine=search)
         search.search.assert_called_once_with("A Test!")
         self.assertEqual(result.steps[0].argument, "a test")
         self.assertEqual(result.termination, "tool_error")
@@ -168,7 +191,7 @@ class TestExperimentRules(unittest.TestCase):
             ("Action: Calculate[2+3]", TokenUsage(10, 4)),
             ("Action: Finish[5]", TokenUsage(3, 2, 13)),
         ])
-        result = run_react(row["question"], generate, task="gsm8k")
+        result = ask_with_script(row["question"], generate)
         record = score_run(result, row, "gsm8k")
         self.assertEqual(result.token_usage, TokenUsage(13, 6, 13))
         self.assertEqual((record["input_tokens"], record["output_tokens"]), (13, 6))
@@ -186,7 +209,7 @@ class TestExperimentRules(unittest.TestCase):
         self.assertEqual(corpus["title"].tolist(), ["Rome", "Paris", "Lima"])
         search = SearchEngine(corpus=corpus, top_k=2)
         generate = scripted_generator("Action: Search[Rome]", "Action: Search[Paris]", "Action: Finish[Rome]")
-        result = run_react("Question?", generate, task="hotpotqa", search_engine=search)
+        result = ask_with_script("Question?", generate, search_engine=search)
         self.assertEqual(len(hotpotqa_supporting_documents(rows.iloc[0])), 2)
         record = score_run(result, rows.iloc[0], "hotpotqa")
         self.assertEqual((record["searches"], record["gold_searches"]), (2, 2))
@@ -209,7 +232,7 @@ class TestExperimentRules(unittest.TestCase):
             sequences=torch.tensor([[1, 2, 3, 4, 5]])
         )
 
-        result = ReActAgent(model, task="gsm8k").run("Question?")
+        result = ReActAgent(model).ask("Question?")
 
         self.assertEqual(len(model.model.generate.call_args.kwargs["stopping_criteria"]), 1)
         self.assertEqual(result.steps[0].raw_output, " Action: Finish[5]")
@@ -221,7 +244,7 @@ class TestExperimentRules(unittest.TestCase):
             "Thought: Add.\nAction: Calculate[2 + 3]\nObservation: 6\nAction: Finish[6]",
             "Action: Finish[5]",
         )
-        result = run_react("What is 2 + 3?", generate, task="gsm8k")
+        result = ask_with_script("What is 2 + 3?", generate)
         messages = generate.call_args.args[0]
         self.assertEqual(messages[-2]["content"], "Thought: Add.\nAction: Calculate[2 + 3]")
         self.assertEqual(messages[-1]["content"], "Observation: 5\n")
@@ -229,7 +252,7 @@ class TestExperimentRules(unittest.TestCase):
 
     def test_baselines_are_not_cut(self):
         generate = scripted_generator("Action: Finish[5]\nFinish[5]")
-        result = run_react("Question?", generate, task="gsm8k", mode="direct")
+        result = ask_with_script("Question?", generate, mode="direct")
         self.assertEqual(result.termination, "malformed_action")
 
 
@@ -376,7 +399,7 @@ class TestFedericoTools(unittest.TestCase):
         ]:
             with self.subTest(expression=expression):
                 generate = scripted_generator(f"Action: Calculate[{expression}]", "Action: Finish[1]")
-                result = run_react("Question?", generate, task="gsm8k")
+                result = ask_with_script("Question?", generate)
                 self.assertEqual(result.steps[0].observation, observation)
                 self.assertEqual(
                     generate.call_args.args[0][-1]["content"], f"Observation: {observation}\n"
@@ -390,7 +413,7 @@ class TestFedericoTools(unittest.TestCase):
         ]:
             with self.subTest(expression=expression):
                 generate = scripted_generator(f"Action: Calculate[{expression}]")
-                result = run_react("Question?", generate, task="gsm8k")
+                result = ask_with_script("Question?", generate)
                 self.assertEqual(result.termination, "invalid_tool_input")
                 self.assertTrue(result.error.startswith(error))
                 self.assertTrue(result.steps[0].tool_called)
@@ -404,9 +427,7 @@ class TestFedericoTools(unittest.TestCase):
         search_engine.search.return_value = pd.DataFrame({"document": documents})
         generate = scripted_generator("Action: Search[ Front Row ]", "Action: Finish[Apple]")
 
-        result = run_react(
-            "Question?", generate, task="hotpotqa", search_engine=search_engine
-        )
+        result = ask_with_script("Question?", generate, search_engine=search_engine)
 
         search_engine.search.assert_called_once_with("Front Row")
         self.assertEqual(result.steps[0].documents, documents)
@@ -424,7 +445,7 @@ class TestReActLoop(unittest.TestCase):
     def test_calculator_loop(self):
         """Execute a calculation, return the observation to the model, and finish."""
         generate = scripted_generator("Action: Calculate[15 + 18]", "Action: Finish[33]")
-        result = run_react("What is 15 + 18?", generate, task="gsm8k")
+        result = ask_with_script("What is 15 + 18?", generate)
 
         self.assertEqual(result.answer, "33")
         self.assertEqual(generate.call_count, 2)
@@ -439,10 +460,7 @@ class TestReActLoop(unittest.TestCase):
         )
         generate = scripted_generator("Action: Search[Hideaki Anno]", "Action: Finish[Ube]")
 
-        result = run_react(
-            "Where was Hideaki Anno born?", generate,
-            task="hotpotqa", search_engine=search_engine,
-        )
+        result = ask_with_script("Where was Hideaki Anno born?", generate, search_engine=search_engine)
 
         self.assertEqual(result.answer, "Ube")
         search_engine.search.assert_called_once_with("Hideaki Anno")
@@ -457,10 +475,7 @@ class TestReActLoop(unittest.TestCase):
             "Action: Search[Eiffel Tower location]", "Action: Finish[Paris]"
         )
 
-        result = run_react(
-            "Where is the Eiffel Tower located?", generate,
-            task="hotpotqa", search_engine=search_engine,
-        )
+        result = ask_with_script("Where is the Eiffel Tower located?", generate, search_engine=search_engine)
 
         self.assertEqual(result.answer, "Paris")
         self.assertEqual(generate.call_count, 2)
@@ -477,7 +492,7 @@ class TestReActLoop(unittest.TestCase):
         instead of raising RuntimeError.
         """
         generate = Mock(return_value=("Action: Calculate[15 + 18]", TokenUsage(5, 2)))
-        result = run_react("What is 15 + 18?", generate, task="gsm8k", max_steps=2)
+        result = ask_with_script("What is 15 + 18?", generate, max_steps=2)
 
         self.assertEqual(result.termination, "budget_exhausted")
         self.assertEqual(generate.call_count, 2)
@@ -491,7 +506,7 @@ class TestReActLoop(unittest.TestCase):
         reply, instead of raising ValueError.
         """
         generate = scripted_generator("I do not know what to do.")
-        result = run_react("What is 15 + 18?", generate, task="gsm8k")
+        result = ask_with_script("What is 15 + 18?", generate)
 
         self.assertEqual(result.termination, "missing_action")
         self.assertEqual(result.steps[0].raw_output, "I do not know what to do.")
@@ -505,7 +520,7 @@ class TestReActLoop(unittest.TestCase):
         still solve problems that need no search.
         """
         generate = scripted_generator("Action: Search[Hideaki Anno]")
-        result = run_react("Where was Hideaki Anno born?", generate)
+        result = ask_with_script("Where was Hideaki Anno born?", generate)
 
         self.assertEqual(result.termination, "tool_error")
 
@@ -516,7 +531,7 @@ class TestReActLoop(unittest.TestCase):
         generate = scripted_generator(
             "Action: Search[thing]", "Action: Calculate[2 + 3]", "Action: Finish[5]"
         )
-        result = run_react("Question?", generate, search_engine=search)
+        result = ask_with_script("Question?", generate, search_engine=search)
         self.assertEqual(result.termination, "finished")
         self.assertEqual(result.answer, "5")
         self.assertEqual(sum(s.tool_called for s in result.steps), 2)
@@ -530,7 +545,7 @@ class TestReActLoop(unittest.TestCase):
         ]:
             with self.subTest(answer=answer):
                 generate = scripted_generator(f"Action: Finish[{answer}]")
-                result = run_react("Question?", generate, task="gsm8k")
+                result = ask_with_script("Question?", generate)
                 self.assertEqual(gsm8k_correct(result.answer, gold), correct)
 
     def test_hotpotqa_precision_recall(self):
@@ -569,7 +584,7 @@ class TestReActLoop(unittest.TestCase):
             "Action: Calculate[2 + three]",
             "Action: Finish[The calculation could not be completed.]",
         )
-        result = run_react("Calculate 2 plus three.", generate, task="gsm8k")
+        result = ask_with_script("Calculate 2 plus three.", generate)
 
         self.assertEqual(result.termination, "invalid_tool_input")
         self.assertEqual(

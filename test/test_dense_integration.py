@@ -3,13 +3,14 @@
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import numpy as np
 import pandas as pd
 
+from reactagenthlt.agents.prompts import REACT
+from reactagenthlt.agents.react import ReActAgent
 from reactagenthlt.language_model import TokenUsage
-from reactagenthlt.agents.react import run_react
 from reactagenthlt.tools import SearchEngine
 
 
@@ -57,13 +58,13 @@ class TestDenseControllerIntegration(unittest.TestCase):
             messages = []
             responses = iter(["Action: Search[water]", "Action: Finish[River]"])
 
-            def generate(chat):
+            def generate(chat, **kwargs):
                 messages.append(chat)
                 return next(responses), TokenUsage(0, 0)
 
-            result = run_react(
-                "Where does water flow?", generate, task="hotpotqa", search_engine=engine
-            )
+            agent = ReActAgent(Mock(generate=generate), search_engine=engine)
+            agent.add_system_prompt(REACT)
+            result = agent.ask("Where does water flow?")
             self.assertEqual(result.answer, "River")
             self.assertIn("Observation: River\n\nWater flows.", messages[1][-1]["content"])
 

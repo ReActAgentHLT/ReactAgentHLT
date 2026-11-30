@@ -20,7 +20,7 @@ class TestReActTrace(unittest.TestCase):
         engine = Mock()
         engine.search.return_value = pd.DataFrame({"document": ["The first value is 2.", "The second is 3."]})
         trace = Mock()
-        result = ReActAgent(model, search_engine=engine).run("What is the total?", on_trace=trace)
+        result = ReActAgent(model, search_engine=engine).ask("What is the total?", on_trace=trace)
         documents = "The first value is 2.\n\nThe second is 3."
         self.assertEqual([call.args for call in trace.call_args_list], [
             ("reply", "Thought: Find the values.\nAction: Search[values]"),

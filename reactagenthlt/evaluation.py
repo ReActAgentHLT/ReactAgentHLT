@@ -14,7 +14,8 @@ import pandas as pd
 from tqdm import tqdm
 
 from reactagenthlt.agents import ReActAgent
-from reactagenthlt.agents.react import AGENT_MODES, BASELINES, RunResult
+from reactagenthlt.agents.prompts import PROMPTS
+from reactagenthlt.agents.react import AGENT_MODES, MODES, RunResult
 from reactagenthlt.language_model import LanguageModel
 from reactagenthlt.preprocessing import hotpotqa_supporting_documents, load_gsm8k, load_hotpotqa
 from reactagenthlt.tools import SearchEngine
@@ -144,6 +145,8 @@ def evaluate(
         verbose: Print one status line per question with running metrics.
         perplexity: Score the final and gold answer text (Transformers only).
     """
+    if mode not in MODES:
+        raise ValueError(f"Unknown mode {mode!r}")
     if perplexity and model.config.get("backend") == "llama_cpp":
         raise ValueError("Answer perplexity requires a Transformers model config, not llama_cpp.")
     if dataset == "hotpotqa":
@@ -155,8 +158,12 @@ def evaluate(
     if n is not None:
         data = data.sample(n, random_state=seed)
 
-    search_engine = SearchEngine(kind="sparse", search_by="document", top_k=k)
-    agent = ReActAgent(model, search_engine, max_steps=budget, task=dataset)
+    search_engine = (
+        SearchEngine(kind="sparse", search_by="document", top_k=k)
+        if mode in AGENT_MODES else None
+    )
+    agent = ReActAgent(model, search_engine, max_steps=budget)
+    agent.add_system_prompt(PROMPTS[mode])
     config = dict(zip(CONFIG, (model.config["model"], dataset, mode, k, budget)))
 
     records = []
@@ -169,7 +176,7 @@ def evaluate(
 
     bar = tqdm(data.iterrows(), total=total, desc=f"{dataset} {mode}")
     for done, (_, row) in enumerate(bar, start=1):
-        result = agent.run(row["question"], mode=mode)
+        result = agent.ask(row["question"], mode=mode)
         scored = score_run(result, row, dataset)
         if perplexity:
             scored.update(_answer_perplexities(model, result, row["answer"]))
@@ -473,7 +480,7 @@ def main(
         help="local model to run" if model_choices else "path to a model config JSON",
     )
     parser.add_argument("--dataset", required=True, choices=DEFAULT_BUDGETS)
-    parser.add_argument("--mode", choices=sorted(AGENT_MODES | BASELINES.keys()), default="react")
+    parser.add_argument("--mode", choices=sorted(MODES), default="react")
     parser.add_argument("-k", "--k", type=positive_int, default=3, help="paragraphs per search (default: 3)")
     parser.add_argument("--budget", type=positive_int, help="action budget (default: 7 for HotpotQA, 9 for GSM8K)")
     parser.add_argument("--n", type=positive_int, help="sample size (default: evaluate the full split)")

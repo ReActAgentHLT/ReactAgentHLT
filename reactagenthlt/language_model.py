@@ -6,6 +6,7 @@ from urllib.request import Request, urlopen
 from uuid import uuid4
 
 import torch
+from jinja2 import TemplateError
 from transformers import (
     AutoModelForCausalLM,
     AutoTokenizer,
@@ -154,14 +155,26 @@ class LanguageModel:
         self._closing_token: int | None = None
 
     def _render(self, messages: list[dict[str, str]]) -> str:
-        return str(
-            self.tokenizer.apply_chat_template(
-                messages,
-                add_generation_prompt=True,
-                tokenize=False,
+        def render(chat: list[dict[str, str]]) -> str:
+            return str(self.tokenizer.apply_chat_template(
+                chat, add_generation_prompt=True, tokenize=False,
                 **self.config.get("chat_template_kwargs", {}),
-            )
-        )
+            ))
+
+        try:
+            return render(messages)
+        except TemplateError as error:
+            if "system role not supported" not in str(error).lower():
+                raise
+            # Gemma's template only accepts user/assistant turns. Preserve the
+            # caller's instructions by moving them into the first user turn.
+            first_user = 0
+            while first_user < len(messages) and messages[first_user]["role"] == "system":
+                first_user += 1
+            if not 0 < first_user < len(messages) or messages[first_user]["role"] != "user":
+                raise
+            content = "\n\n".join(message["content"] for message in messages[:first_user + 1])
+            return render([{"role": "user", "content": content}, *messages[first_user + 1:]])
 
     @torch.inference_mode()
     def generate(
