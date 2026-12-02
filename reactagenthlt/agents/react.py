@@ -23,7 +23,7 @@ from reactagenthlt.agents.parsing import (
     validate_final_answer,
 )
 from reactagenthlt.agents.prompts import FORCE_FINISH, REITERATE
-from reactagenthlt.language_model import LanguageModel, TokenUsage
+from reactagenthlt.language_model import GenerationContextOverflow, LanguageModel, TokenUsage
 from reactagenthlt.tools import Calculator, SearchEngine
 
 TOOLS = {"Search", "Calculate"}
@@ -99,6 +99,10 @@ def _call_model(
             if result.mode in AGENT_MODES
             else truncate_after_finish(text)
         )
+    except GenerationContextOverflow as error:
+        result.termination = "generation_context_overflow"
+        result.error = str(error)
+        return None
     except Exception as error:
         result.termination = "model_error"
         result.error = f"{type(error).__name__}: {error}"

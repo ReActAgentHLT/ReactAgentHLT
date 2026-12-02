@@ -1,3 +1,4 @@
+from pathlib import Path
 from typing import cast
 
 import pandas as pd
@@ -10,7 +11,8 @@ GSM_PLUS_REVISION = "3b708db57b96a16e8e3368ed2956990c0809440e"
 
 
 def load_hotpotqa(
-    setting: str = "distractor", train: bool = False, *, include_context: bool = False
+    setting: str = "distractor", train: bool = False, *, include_context: bool = False,
+    path: Path | None = None,
 ) -> pd.DataFrame:
     """
     Fetch HotPotQA dataset from HuggingFace and returns it as a `pandas`
@@ -34,7 +36,8 @@ def load_hotpotqa(
     split = "validation" if not train else "train"
     ds = cast(
         pd.DataFrame,
-        load_dataset("hotpotqa/hotpot_qa", setting)[split].to_pandas(),
+        pd.read_parquet(path) if path is not None
+        else load_dataset("hotpotqa/hotpot_qa", setting)[split].to_pandas(),
     )
 
     columns = ["question", "answer"]
@@ -47,6 +50,8 @@ def load_gsm8k(
     setting: str = "main",
     train: bool = False,
     reasoning: bool = False,
+    *,
+    path: Path | None = None,
 ) -> pd.DataFrame:
     """
     Fetch GSM8K dataset from HuggingFace and returns it as a `pandas`
@@ -74,7 +79,8 @@ def load_gsm8k(
     split = "test" if not train else "train"
     ds = cast(
         pd.DataFrame,
-        load_dataset("openai/gsm8k", setting)[split].to_pandas(),
+        pd.read_parquet(path) if path is not None
+        else load_dataset("openai/gsm8k", setting)[split].to_pandas(),
     )
 
     if not reasoning:
@@ -97,11 +103,13 @@ def load_gsm8k(
     return ds
 
 
-def load_gsm_plus(*, original: bool = False) -> pd.DataFrame:
+def load_gsm_plus(*, original: bool = False, path: Path | None = None) -> pd.DataFrame:
     """Load the GSM-Plus digit expansion test pairs, selecting one side."""
     data = cast(
         pd.DataFrame,
-        load_dataset("qintongli/GSM-Plus", revision=GSM_PLUS_REVISION, split="test").to_pandas(),
+        pd.read_json(path, lines=True, dtype={"answer": str, "seed_answer": str})
+        if path is not None
+        else load_dataset("qintongli/GSM-Plus", revision=GSM_PLUS_REVISION, split="test").to_pandas(),
     )
     fields = ["seed_question", "seed_answer"] if original else ["question", "answer"]
     pairs = data.loc[data["perturbation_type"].eq("digit expansion"), fields].copy()

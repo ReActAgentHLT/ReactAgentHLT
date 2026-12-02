@@ -23,6 +23,26 @@ def completion_error(status, error_type, message):
 
 
 class TestTrajectory(unittest.TestCase):
+    def test_reuses_only_shared_prior_and_consecutive_observation_prefixes(self):
+        frame = pd.DataFrame([{"question": "What is four?", "answer": "4"}])
+        model = Mock(config={"model": "fake"})
+        replies = ["Action: Calculate[1+1]", "Action: Calculate[2+2]", "Action: Finish[4]"]
+        model.generate.side_effect = [(reply, TokenUsage(1, 1)) for reply in replies * 2]
+        model.answer_log_probability.return_value = (-math.log(2), 1)
+        prior_cache = {}
+        for _ in range(2):
+            result = evaluate(
+                model, "gsm8k", 3, 9, data=frame, search_engine=Mock(), trajectory=True,
+                gold_prior_cache=prior_cache, reuse_trajectory_prefix=True, progress=False,
+            )
+            self.assertEqual(len(json.loads(result.iloc[0].gold_trajectory)), 3)
+            self.assertEqual(result.iloc[0].prior_gold_tokens, 1)
+        self.assertEqual(list(prior_cache), [("What is four?", "4")])
+        self.assertEqual(
+            [call.kwargs for call in model.answer_log_probability.call_args_list],
+            [{}, {}, {"reuse_prefix": True}, {}, {"reuse_prefix": True}],
+        )
+
     @patch("reactagenthlt.evaluation.SearchEngine")
     @patch("reactagenthlt.evaluation.load_gsm8k")
     def test_scoring_overflow_keeps_checkpoints_and_next_question(self, load, search):
@@ -278,3 +298,30 @@ class TestTrajectoryScorers(unittest.TestCase):
         })))
         with self.assertRaisesRegex(RuntimeError, "forced target"):
             model.answer_log_probability([], "gold")
+
+    def test_llama_scores_the_answer_in_one_request_on_the_assigned_slot(self):
+        model = LlamaCppLanguageModel(
+            "http://localhost:8080", "fake", slot_id=1,
+            single_request_scores=True, context_window=5,
+        )
+        model._render = Mock(return_value="context")
+        model._tokenize = Mock(side_effect=[[2, 3], [0, 1]])
+        model._post = Mock(return_value=io.StringIO(json.dumps({
+            "tokens_evaluated": 2,
+            "completion_probabilities": [
+                {"id": target, "logprob": -target, "top_logprobs": [{"logprob": -0.1}]}
+                for target in (2, 3)
+            ],
+        })))
+        self.assertEqual(model.answer_log_probability([], "gold", reuse_prefix=True), (-5, 2))
+        model._post.assert_called_once_with("/completion", {
+            "prompt": [0, 1], "n_predict": 2, "temperature": 0, "n_probs": 1,
+            "post_sampling_probs": False, "backend_sampling": False, "cache_prompt": True,
+            "grammar": "root ::= <[2]> <[3]>", "id_slot": 1,
+        })
+
+        model._tokenize.side_effect = [[2, 3], [0, 1, 0, 1]]
+        model._post.reset_mock()
+        with self.assertRaises(ScoringContextOverflow):
+            model.answer_log_probability([], "gold")
+        model._post.assert_not_called()

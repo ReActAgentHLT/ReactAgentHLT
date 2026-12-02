@@ -27,6 +27,10 @@ class ScoringContextOverflow(RuntimeError):
     """The trajectory scoring input exceeded the backend's context window."""
 
 
+class GenerationContextOverflow(RuntimeError):
+    """The generation prompt exceeded the backend's context window."""
+
+
 @dataclass
 class TokenUsage:
     input_tokens: int  # newly supplied prompt tokens, including template framing
@@ -344,11 +348,11 @@ class LanguageModel:
 
     @torch.inference_mode()
     def answer_log_probability(
-        self, messages: list[dict[str, str]], answer: str,
+        self, messages: list[dict[str, str]], answer: str, *, reuse_prefix: bool = False,
     ) -> tuple[float, int]:
         """Return the summed natural log probability and the number of answer tokens."""
         if self._llama_client is not None:
-            return self._llama_client.answer_log_probability(messages, answer)
+            return self._llama_client.answer_log_probability(messages, answer, reuse_prefix=reuse_prefix)
 
         # Keep the assistant-generation boundary fixed by tokenizing the answer
         # separately from the rendered chat.
@@ -381,6 +385,9 @@ class LlamaCppLanguageModel:
         sampling: dict[str, Any] | None = None,
         kv_cache: bool = True,
         timeout: float = 180.0,
+        slot_id: int | None = None,
+        single_request_scores: bool = False,
+        context_window: int | None = None,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.config: dict[str, Any] = {
@@ -395,6 +402,9 @@ class LlamaCppLanguageModel:
         }
         self.use_kv_cache = bool(kv_cache)
         self.timeout = timeout
+        self.slot_id = slot_id
+        self.single_request_scores = single_request_scores
+        self.context_window = context_window
         self.reset_cache()
 
     def reset_cache(self) -> None:
@@ -421,10 +431,27 @@ class LlamaCppLanguageModel:
         ) as response:
             return json.load(response)["tokens"]
 
-    def _scoring_completion(self, payload: dict[str, Any]) -> dict[str, Any]:
+    @staticmethod
+    def _context_error(status: int, detail: Any) -> bool:
+        if not isinstance(detail, dict):
+            return False
+        kind = (status, detail.get("type"))
+        message = detail.get("message")
+        return (
+            kind == (400, "exceed_context_size_error")
+            or (kind, message) == (
+                (400, "invalid_request_error"),
+                "the request exceeds the available context size. "
+                "try increasing the context size or enable context shift",
+            )
+            or (kind, message) == ((500, "server_error"), "Context size has been exceeded.")
+        )
+
+    def _completion(self, payload: dict[str, Any], overflow: type[RuntimeError]):
+        if self.slot_id is not None:
+            payload = {**payload, "id_slot": self.slot_id}
         try:
-            with self._post("/completion", payload) as response:
-                return json.load(response)
+            return self._post("/completion", payload)
         except HTTPError as error:
             if error.code not in (400, 500):
                 raise
@@ -434,51 +461,37 @@ class LlamaCppLanguageModel:
                 except (json.JSONDecodeError, UnicodeDecodeError):
                     body = None
             detail = body.get("error") if isinstance(body, dict) else None
-            if isinstance(detail, dict):
-                kind = (error.code, detail.get("type"))
-                message = detail.get("message")
-                if (
-                    kind == (400, "exceed_context_size_error")
-                    or (kind, message) == (
-                        (400, "invalid_request_error"),
-                        "the request exceeds the available context size. "
-                        "try increasing the context size or enable context shift",
-                    )
-                    or (kind, message) == ((500, "server_error"), "Context size has been exceeded.")
-                ):
-                    raise ScoringContextOverflow("Scoring context window exceeded.") from error
+            if self._context_error(error.code, detail):
+                raise overflow("llama-server context window exceeded.") from error
             raise
 
-    def answer_log_probability(
-        self, messages: list[dict[str, str]], answer: str,
-    ) -> tuple[float, int]:
-        answer_ids = self._tokenize(answer, add_special=False)
-        if not answer_ids:
-            raise ValueError("Cannot score an empty answer.")
-        prompt = self._tokenize(self._render(messages), add_special=True)
+    def _scoring_completion(self, payload: dict[str, Any]) -> dict[str, Any]:
+        with self._completion(payload, ScoringContextOverflow) as response:
+            return json.load(response)
+
+    def _forced_logprobs(
+        self, prompt: list[int], targets: list[int], *, cache_prompt: bool,
+        **constraint: Any,
+    ) -> list[float]:
+        completion = self._scoring_completion({
+            "prompt": prompt,
+            "n_predict": len(targets),
+            "temperature": 0,
+            "n_probs": 1,
+            "post_sampling_probs": False,
+            "backend_sampling": False,
+            "cache_prompt": cache_prompt,
+            **constraint,
+        })
+        if completion.get("truncated") is True:
+            raise ScoringContextOverflow("Scoring context window exceeded.")
+        if completion.get("tokens_evaluated") != len(prompt):
+            raise RuntimeError("llama-server did not evaluate the full scoring prompt.")
+        probabilities = completion.get("completion_probabilities", [])
+        if [item.get("id") for item in probabilities] != targets:
+            raise RuntimeError("llama-server did not return the forced target token's probability.")
         logprobs = []
-        for target in answer_ids:
-            # Bias selects this token only in the sampler. With pre-sampling
-            # probabilities the server reports its logprob from the raw logits,
-            # even when the target is absent from the top_logprobs list.
-            completion = self._scoring_completion({
-                "prompt": prompt,
-                "n_predict": 1,
-                "temperature": 0,
-                "logit_bias": [[target, 1_000_000]],
-                "n_probs": 1,
-                "post_sampling_probs": False,
-                "backend_sampling": False,
-                "cache_prompt": False,
-            })
-            if completion.get("truncated") is True:
-                raise ScoringContextOverflow("Scoring context window exceeded.")
-            if completion.get("tokens_evaluated") != len(prompt):
-                raise RuntimeError("llama-server did not evaluate the full scoring prompt.")
-            probabilities = completion.get("completion_probabilities", [])
-            if len(probabilities) != 1 or probabilities[0].get("id") != target:
-                raise RuntimeError("llama-server did not return the forced target token's probability.")
-            probability = probabilities[0]
+        for probability in probabilities:
             logprob = probability.get("logprob")
             top = probability.get("top_logprobs", [])
             best = top[0].get("logprob") if len(top) == 1 else None
@@ -491,7 +504,30 @@ class LlamaCppLanguageModel:
             ):
                 raise RuntimeError("llama-server did not return a valid pre-sampling target logprob.")
             logprobs.append(logprob)
-            prompt.append(target)
+        return logprobs
+
+    def answer_log_probability(
+        self, messages: list[dict[str, str]], answer: str, *, reuse_prefix: bool = False,
+    ) -> tuple[float, int]:
+        """Score the exact answer token IDs using their pre-sampling probabilities."""
+        answer_ids = self._tokenize(answer, add_special=False)
+        if not answer_ids:
+            raise ValueError("Cannot score an empty answer.")
+        prompt = self._tokenize(self._render(messages), add_special=True)
+        if self.context_window and len(prompt) + len(answer_ids) - 1 >= self.context_window:
+            raise ScoringContextOverflow("Scoring context window exceeded.")
+        if self.single_request_scores:
+            grammar = "root ::= " + " ".join(f"<[{target}]>" for target in answer_ids)
+            logprobs = self._forced_logprobs(
+                prompt, answer_ids, cache_prompt=reuse_prefix, grammar=grammar,
+            )
+        else:
+            logprobs = []
+            for index, target in enumerate(answer_ids):
+                logprobs.extend(self._forced_logprobs(
+                    prompt + answer_ids[:index], [target],
+                    cache_prompt=False, logit_bias=[[target, 1_000_000]],
+                ))
         return math.fsum(logprobs), len(answer_ids)
 
     def generate(
@@ -533,7 +569,7 @@ class LlamaCppLanguageModel:
         generated: list[int] = []
         usage: TokenUsage | None = None
         finished = ended_with_eos = False
-        with self._post("/completion", payload) as response:
+        with self._completion(payload, GenerationContextOverflow) as response:
             for line in response:
                 if not line.startswith(b"data: "):
                     continue
@@ -542,7 +578,10 @@ class LlamaCppLanguageModel:
                     break
                 event = json.loads(data)
                 if "error" in event:
-                    raise RuntimeError(event["error"])
+                    detail = event["error"]
+                    if isinstance(detail, dict) and self._context_error(detail.get("code"), detail):
+                        raise GenerationContextOverflow("llama-server context window exceeded.")
+                    raise RuntimeError(detail)
                 ids = event.get("tokens") or []
                 if not event.get("stop") and not event.get("content") and not ids:
                     continue
@@ -556,7 +595,7 @@ class LlamaCppLanguageModel:
                 )
                 if event.get("stop"):
                     if event.get("truncated"):
-                        raise RuntimeError("The prompt exceeded the model context")
+                        raise GenerationContextOverflow("llama-server context window exceeded.")
                     ended_with_eos = event.get("stop_type") == "eos"
                     finished = True
                     break

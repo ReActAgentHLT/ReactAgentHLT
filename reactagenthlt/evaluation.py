@@ -105,6 +105,8 @@ def score_run(result: RunResult, row: pd.Series, dataset: str) -> dict:
     }
     if "id" in row:
         record["question_id"] = row["id"]
+    if result.error is not None:
+        record["error"] = result.error
     if dataset == "hotpotqa":
         record.update(hotpotqa_scores(result.answer, row["answer"]))
         record["correct"] = record["f1"] >= F1_THRESHOLD
@@ -141,18 +143,35 @@ def _gold_trajectory(
     question: str,
     gold: str,
     system_prompts: list[dict[str, str]],
+    *,
+    prior_cache: dict[tuple[str, str], tuple[float, int]] | None = None,
+    reuse_prefix: bool = False,
 ) -> dict:
     question = question.strip()
     question_turn = f"Question: {question}\n"
 
-    def probe(context: list[dict[str, str]], pending: str) -> tuple[float, int]:
+    def probe(
+        context: list[dict[str, str]], pending: str, *, reuse: bool = False,
+    ) -> tuple[float, int]:
         messages = [*context, {"role": "user", "content": pending + "\n" + ANSWER_ONLY}]
+        if reuse:
+            return model.answer_log_probability(messages, gold, reuse_prefix=True)
         return model.answer_log_probability(messages, gold)
 
     trajectory = []
     trajectory_error = None
+    prior_score = None
     try:
-        prior, n_tokens = probe([], question_turn)
+        prior_key = (question, gold)
+        if prior_cache is not None:
+            prior_score = prior_cache.get(prior_key)
+        if prior_score is None:
+            prior_score = probe([], question_turn)
+            if prior_cache is not None:
+                # The first completed value wins even when two slots encounter
+                # an identical question and answer concurrently.
+                prior_score = prior_cache.setdefault(prior_key, prior_score)
+        prior, n_tokens = prior_score
         trajectory.append({
             "index": 0, "action": None, "gold_ppl": math.exp(-prior / n_tokens), "gain_bits": 0.0,
         })
@@ -171,7 +190,7 @@ def _gold_trajectory(
                 {"role": "assistant", "content": step.raw_output},
             ])
             pending = f"Observation: {step.observation}\n"
-            logprob, token_count = probe(context, pending)
+            logprob, token_count = probe(context, pending, reuse=reuse_prefix and len(trajectory) > 1)
             trajectory.append({
                 "index": len(trajectory),
                 "action": step.action,
@@ -183,6 +202,8 @@ def _gold_trajectory(
 
     return {
         "gold_trajectory": json.dumps(trajectory),
+        "prior_gold_logprob": prior_score[0] if prior_score else None,
+        "prior_gold_tokens": prior_score[1] if prior_score else None,
         "prior_gold_ppl": trajectory[0]["gold_ppl"] if trajectory else float("nan"),
         "final_gold_ppl": trajectory[-1]["gold_ppl"] if trajectory_error is None else float("nan"),
         "final_gain_bits": trajectory[-1]["gain_bits"] if trajectory_error is None else float("nan"),
@@ -205,6 +226,12 @@ def evaluate(
     verbose: bool = False,
     perplexity: bool = False,
     trajectory: bool = False,
+    data: pd.DataFrame | None = None,
+    search_engine: SearchEngine | None = None,
+    on_record: Callable[[dict], None] | None = None,
+    gold_prior_cache: dict[tuple[str, str], tuple[float, int]] | None = None,
+    reuse_trajectory_prefix: bool = False,
+    progress: bool = True,
 ) -> pd.DataFrame:
     """
     Run the agent on `dataset` and return one row per question.
@@ -222,28 +249,33 @@ def evaluate(
         verbose: Print one status line per question with running metrics.
         perplexity: Score the final and gold answer text (Transformers only).
         trajectory: Score the gold answer at the question-only prior and after each observation.
+        data: Optional preloaded rows. With no sample size, use all supplied rows.
+        search_engine: Optional shared retrieval index configured for this run's k.
+        on_record: Optional callback receiving each finished evaluation record.
+        gold_prior_cache: Optional shared question-only scores from the same model and scorer.
+        reuse_trajectory_prefix: Reuse the llama.cpp scoring prefix after the first observation.
+        progress: Display the per-run progress bar.
     """
     if mode not in MODES:
         raise ValueError(f"Unknown mode {mode!r}")
     if perplexity and model.config.get("backend") == "llama_cpp":
         raise ValueError("Answer perplexity requires a Transformers model config, not llama_cpp.")
-    if dataset == "hotpotqa":
-        data = load_hotpotqa(include_context=True)
-    elif dataset == "gsm8k":
-        data = load_gsm8k()
-    elif dataset in GSM_PLUS_DATASETS:
-        data = load_gsm_plus(original=dataset == "gsm_plus_base")
-        if n is None:
-            n = GSM_PLUS_SAMPLE_SIZE
-    else:
+    if dataset not in DEFAULT_BUDGETS:
         raise ValueError(f"Unknown dataset {dataset!r}. Choose from {', '.join(DEFAULT_BUDGETS)}.")
+    if data is None:
+        if dataset == "hotpotqa":
+            data = load_hotpotqa(include_context=True)
+        elif dataset == "gsm8k":
+            data = load_gsm8k()
+        else:
+            data = load_gsm_plus(original=dataset == "gsm_plus_base")
+            if n is None:
+                n = GSM_PLUS_SAMPLE_SIZE
     if n is not None:
         data = data.sample(n, random_state=seed)
 
-    search_engine = (
-        SearchEngine(kind="sparse", search_by="document", top_k=k)
-        if mode in AGENT_MODES else None
-    )
+    if mode in AGENT_MODES and search_engine is None:
+        search_engine = SearchEngine(kind="sparse", search_by="document", top_k=k)
     agent = ReActAgent(model, search_engine, max_steps=budget)
     agent.add_system_prompt(PROMPTS[mode])
     config = dict(zip(CONFIG, (model.config["model"], dataset, mode, k, budget)))
@@ -255,19 +287,23 @@ def evaluate(
     em_sum = 0.0
     failed_sum = 0
 
-    bar = tqdm(data.iterrows(), total=total, desc=f"{dataset} {mode}")
+    bar = tqdm(data.iterrows(), total=total, desc=f"{dataset} {mode}", disable=not progress)
     for done, (_, row) in enumerate(bar, start=1):
         result = agent.ask(row["question"], mode=mode)
         scored = score_run(result, row, dataset)
         if dataset in GSM_PLUS_DATASETS:
-            scored["pair_id"] = row["pair_id"]
+            scored["pair_id"] = int(row["pair_id"])
         if perplexity:
             scored.update(_answer_perplexities(model, result, row["answer"]))
         if trajectory:
             scored.update(_gold_trajectory(
                 model, result, row["question"], row["answer"], agent.system_prompts,
+                prior_cache=gold_prior_cache, reuse_prefix=reuse_trajectory_prefix,
             ))
-        records.append(config | scored)
+        record = config | scored
+        if on_record is not None:
+            on_record(record)
+        records.append(record)
 
         correct_sum += int(scored["correct"])
         failed_sum += int(scored["failed_action"])
